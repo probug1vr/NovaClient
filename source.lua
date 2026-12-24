@@ -1,13 +1,12 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.4.0)
---  AIMBOT restored to v1.2.0 feel · FLY = CFrame-based
---  MOBILE: touch UI scaling + fly up/down buttons
---  Menu keys: RightShift | Insert | End | tap the ⭑ orb
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.5.0)
+--  FIXES: proper disable/restore for every feature ·
+--  WalkSpeed enforced every frame · ESP ghost-fix
 --  Paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.4.0"
+local VERSION  = Manifest.version or "1.5.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -28,7 +27,7 @@ local State = {
 	Tracers      = false,
 	Aimbot       = false,
 	TeamCheck    = false,
-	AimSmooth    = 35,   -- % (35 ≈ old 0.35 feel)
+	AimSmooth    = 35,
 	AimFOV       = 120,
 	WallFade     = true,
 	Fly          = false,
@@ -42,15 +41,37 @@ local State = {
 	Fullbright   = false,
 	AntiAFK      = false,
 	MenuOpen     = false,
-	FlyUp        = false, -- held by mobile buttons
+	FlyUp        = false,
 	FlyDown      = false,
 }
+
+-- originals captured on first enable, restored on disable
+local Original = {
+	WalkSpeed = nil,
+	JumpPower = nil,
+	Lighting  = {},
+}
+local LIGHT_PROPS = {"Brightness", "ClockTime", "FogEnd", "GlobalShadows", "Ambient"}
+
+local function captureOriginals()
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum and not Original.WalkSpeed then
+		Original.WalkSpeed = hum.WalkSpeed
+		Original.JumpPower = hum.UseJumpPower and hum.JumpPower or 50
+	end
+	if not Original._lit then
+		Original._lit = true
+		for _, p in ipairs(LIGHT_PROPS) do
+			Original.Lighting[p] = Lighting[p]
+		end
+	end
+end
 
 local ACCENT   = Color3.fromRGB(126, 87, 255)
 local FRIENDLY = Color3.fromRGB(72, 220, 144)
 local OCCLUDED = Color3.fromRGB(130, 130, 145)
 
--- ═══════════ SMALL HELPERS ═══════════
+-- ═══════════ HELPERS ═══════════
 local function getRoot(char)
 	return char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
 end
@@ -92,13 +113,29 @@ local function newDrawing(kind, props)
 	return obj
 end
 
+local function hideRow(o)
+	if not o then return end
+	pcall(function() o.Box.Visible = false end)
+	pcall(function() o.Name.Visible = false end)
+	pcall(function() o.Dist.Visible = false end)
+	pcall(function() o.Tracer.Visible = false end)
+end
+
 local function removeEsp(plr)
 	local o = espDraw[plr]
 	if o then
+		hideRow(o)
 		for _, d in pairs(o) do
 			if typeof(d) == "table" and d.Remove then pcall(function() d:Remove() end) end
 		end
 		espDraw[plr] = nil
+	end
+end
+
+-- FORCE-HIDE EVERYTHING (called when ESP toggles OFF — kills ghosts)
+local function hideAllEsp()
+	for plr, o in pairs(espDraw) do
+		hideRow(o)
 	end
 end
 
@@ -122,12 +159,12 @@ task.spawn(function()
 		task.wait(0.4)
 		if State.ESP and State.WallFade and hasDrawing then
 			refreshRayFilter()
-			local camPos = Camera.CFrame.Position
 			for plr, o in pairs(espDraw) do
-				local root = getRoot(plr.Character)
-				local hum = getHum(plr.Character)
+				local char = plr.Character
+				local root = getRoot(char)
+				local hum = getHum(char)
 				if root and hum and hum.Health > 0 then
-					o.Blocked = not isVisible(root.Position, plr.Character)
+					o.Blocked = not isVisible(root.Position, char)
 				else
 					o.Blocked = false
 				end
@@ -139,15 +176,14 @@ task.spawn(function()
 end)
 
 -- ═══════════ MOBILE FLY BUTTONS ═══════════
-local mobileFlyGui, btnUp, btnDown
 task.spawn(function()
 	if not IS_TOUCH then return end
-	mobileFlyGui = Instance.new("ScreenGui")
-	mobileFlyGui.Name = "Nova_MobileFly"
-	mobileFlyGui.ResetOnSpawn = false
-	mobileFlyGui.IgnoreGuiInset = true
-	pcall(function() mobileFlyGui.Parent = CoreGui end)
-	if not mobileFlyGui.Parent then mobileFlyGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+	local flyGui = Instance.new("ScreenGui")
+	flyGui.Name = "Nova_MobileFly"
+	flyGui.ResetOnSpawn = false
+	flyGui.IgnoreGuiInset = true
+	pcall(function() flyGui.Parent = CoreGui end)
+	if not flyGui.Parent then flyGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
 
 	local holder = Instance.new("Frame")
 	holder.AnchorPoint = Vector2.new(1, 1)
@@ -155,7 +191,7 @@ task.spawn(function()
 	holder.Size = UDim2.fromOffset(76, 130)
 	holder.BackgroundTransparency = 1
 	holder.Visible = false
-	holder.Parent = mobileFlyGui
+	holder.Parent = flyGui
 
 	local function makeBtn(txt, yPos)
 		local b = Instance.new("TextButton")
@@ -175,13 +211,15 @@ task.spawn(function()
 		return b
 	end
 
-	btnUp   = makeBtn("▲", 0)
-	btnDown = makeBtn("▼", 74)
+	local btnUp   = makeBtn("▲", 0)
+	local btnDown = makeBtn("▼", 74)
 
 	btnUp.MouseButton1Down:Connect(function()   State.FlyUp = true   end)
 	btnUp.MouseButton1Up:Connect(function()     State.FlyUp = false  end)
+	btnUp.MouseLeave:Connect(function()         State.FlyUp = false  end)
 	btnDown.MouseButton1Down:Connect(function() State.FlyDown = true end)
 	btnDown.MouseButton1Up:Connect(function()   State.FlyDown = false end)
+	btnDown.MouseLeave:Connect(function()       State.FlyDown = false end)
 
 	_G.__NovaFlyHolder = holder
 end)
@@ -193,7 +231,7 @@ RunService.RenderStepped:Connect(function(deltaTime)
 	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
 	local wantEsp = State.ESP and hasDrawing
 
-	-- ---------- ESP (single pass) ----------
+	-- ---------- ESP ----------
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer then
 			local char = plr.Character
@@ -209,13 +247,11 @@ RunService.RenderStepped:Connect(function(deltaTime)
 					local hum = getHum(char)
 					local alive = hum ~= nil and hum.Health > 0
 					local friendly = isFriendly(plr)
-
 					local baseColor = friendly and FRIENDLY or ACCENT
-					local deadCol = Color3.fromRGB(90, 90, 100)
 
 					o.Box.Size     = Vector2.new(w, h)
 					o.Box.Position = Vector2.new(pos.X - w / 2, pos.Y - h / 2)
-					o.Box.Color    = (alive and (o.Blocked and OCCLUDED or baseColor)) or deadCol
+					o.Box.Color    = (alive and (o.Blocked and OCCLUDED or baseColor)) or Color3.fromRGB(90, 90, 100)
 					o.Box.Transparency = 1
 					o.Box.Visible  = true
 
@@ -223,8 +259,7 @@ RunService.RenderStepped:Connect(function(deltaTime)
 					o.Name.Position = Vector2.new(pos.X, pos.Y - h / 2 - 20)
 					o.Name.Visible = alive
 
-					local dist = math.floor((camPos - root.Position).Magnitude + 0.5)
-					o.Dist.Text = dist .. "m"
+					o.Dist.Text = math.floor((camPos - root.Position).Magnitude + 0.5) .. "m"
 					o.Dist.Position = Vector2.new(pos.X, pos.Y - h / 2 - 38)
 					o.Dist.Visible = alive
 
@@ -238,21 +273,15 @@ RunService.RenderStepped:Connect(function(deltaTime)
 						o.Tracer.Visible = false
 					end
 				else
-					o.Box.Visible = false
-					o.Name.Visible = false
-					o.Dist.Visible = false
-					o.Tracer.Visible = false
+					hideRow(o)
 				end
 			else
-				o.Box.Visible = false
-				o.Name.Visible = false
-				o.Dist.Visible = false
-				o.Tracer.Visible = false
+				hideRow(o)
 			end
 		end
 	end
 
-	-- ---------- AIMBOT (restored v1.2.0 logic exactly) ----------
+	-- ---------- AIMBOT (v1.2.0 logic preserved) ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
 		local mousePos = UIS:GetMouseLocation()
 		local best, bestDist = nil, State.AimFOV
@@ -287,15 +316,12 @@ RunService.RenderStepped:Connect(function(deltaTime)
 
 	-- ---------- FOV RING ----------
 	if _G.__NovaFovRing then
-		_G.__NovaFovRing.Position = UDim2.fromOffset(mousePos and mousePos.X or vpX/2, 0)
-		_G.__NovaFovRing.Visible = State.Aimbot
-	end
-	if _G.__NovaFovRing then
 		local mp = UIS:GetMouseLocation()
 		_G.__NovaFovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
+		_G.__NovaFovRing.Visible = State.Aimbot
 	end
 
-	-- ---------- FLY (CFrame-based: works everywhere, mobile included) ----------
+	-- ---------- FLY (CFrame-based) ----------
 	if State.Fly then
 		local char = LocalPlayer.Character
 		local root = getRoot(char)
@@ -310,7 +336,6 @@ RunService.RenderStepped:Connect(function(deltaTime)
 			if UIS:IsKeyDown(Enum.KeyCode.Space) or State.FlyUp then move += Vector3.yAxis end
 			if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or State.FlyDown then move -= Vector3.yAxis end
 
-			-- kill gravity/inertia so movement is fully ours
 			root.AssemblyLinearVelocity = Vector3.zero
 			root.AssemblyAngularVelocity = Vector3.zero
 
@@ -318,83 +343,66 @@ RunService.RenderStepped:Connect(function(deltaTime)
 				root.CFrame = root.CFrame + (move.Unit * State.FlySpeed * deltaTime)
 			end
 
-			-- keep upright
 			local rot = root.CFrame.Rotation
-			local flatYaw = math.atan2(-rot.LookVector.X, -rot.LookVector.Z)
-			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, flatYaw, 0)
+			local yaw = math.atan2(-rot.LookVector.X, -rot.LookVector.Z)
+			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
 		end
 	end
 end)
 
--- sync mobile fly buttons visibility
-task.spawn(function()
-	while true do
-		task.wait(0.3)
-		if _G.__NovaFlyHolder then
-			_G.__NovaFlyHolder.Visible = State.Fly
-		end
-	end
-end)
-
--- ═══════════ FOV RING ═══════════
-task.spawn(function()
-	local ringGui = Instance.new("ScreenGui")
-	ringGui.Name = "Nova_FOV"
-	ringGui.ResetOnSpawn = false
-	ringGui.IgnoreGuiInset = true
-	pcall(function() ringGui.Parent = CoreGui end)
-	if not ringGui.Parent then ringGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
-
-	local ring = Instance.new("Frame")
-	ring.AnchorPoint = Vector2.new(0.5, 0.5)
-	ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
-	ring.BackgroundTransparency = 1
-	ring.Visible = false
-	ring.Parent = ringGui
-	Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
-	local rs = Instance.new("UIStroke")
-	rs.Color = ACCENT
-	rs.Thickness = 1.5
-	rs.Transparency = 0.4
-	rs.Parent = ring
-	_G.__NovaFovRing = ring
-
-	task.spawn(function()
-		while ringGui.Parent do
-			ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
-			task.wait(0.2)
-		end
-	end)
-end)
-
--- ═══════════ OTHER SYSTEMS ═══════════
+-- ═══════════ ENFORCE + RESTORE LOOP (runs every frame — wins the race vs games) ═══════════
 RunService.Stepped:Connect(function()
-	if State.Noclip then
-		local char = LocalPlayer.Character
-		if char then
-			for _, part in ipairs(char:GetDescendants()) do
-				if part:IsA("BasePart") and part.CanCollide then
-					part.CanCollide = false
-				end
+	local char = LocalPlayer.Character
+	local hum = getHum(char)
+	if not hum then return end
+
+	-- noclip
+	if State.Noclip and char then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				part.CanCollide = false
 			end
 		end
 	end
-end)
 
-task.spawn(function()
-	while true do
-		task.wait(0.5)
-		local hum = getHum(LocalPlayer.Character)
-		if hum then
-			if State.SpeedBoost then hum.WalkSpeed = State.WalkSpeed end
-			if State.JumpBoost then
-				hum.UseJumpPower = true
-				hum.JumpPower = State.JumpPower
-			end
+	-- walk speed: capture → enforce
+	if State.SpeedBoost then
+		if not Original.WalkSpeed and hum.WalkSpeed ~= State.WalkSpeed then
+			Original.WalkSpeed = hum.WalkSpeed
 		end
+		hum.WalkSpeed = State.WalkSpeed
+	end
+
+	-- jump power: capture → enforce
+	if State.JumpBoost then
+		if not Original.JumpPower then
+			Original.JumpPower = hum.UseJumpPower and hum.JumpPower or 50
+		end
+		hum.UseJumpPower = true
+		hum.JumpPower = State.JumpPower
 	end
 end)
 
+-- ═══════════ RESTORE ON DISABLE ═══════════
+local function restoreDefaults()
+	local hum = getHum(LocalPlayer.Character)
+	if hum then
+		hum.WalkSpeed = Original.WalkSpeed or 16
+		if Original.JumpPower then
+			hum.UseJumpPower = true
+			hum.JumpPower = Original.JumpPower
+		end
+	end
+	Original.WalkSpeed = nil
+	Original.JumpPower = nil
+end
+
+for _, prop in ipairs(LIGHT_PROPS) do
+	-- rebuild Lighting originals early so Fullbright-off works even before first toggle
+	pcall(function() Original.Lighting[prop] = Original.Lighting[prop] or Lighting[prop] end)
+end
+
+-- ═══════════ INFINITE JUMP ═══════════
 UIS.JumpRequest:Connect(function()
 	if State.InfiniteJump then
 		local hum = getHum(LocalPlayer.Character)
@@ -402,6 +410,7 @@ UIS.JumpRequest:Connect(function()
 	end
 end)
 
+-- ═══════════ ANTI-AFK ═══════════
 LocalPlayer.Idled:Connect(function()
 	if State.AntiAFK then
 		VirtualUser:CaptureController()
@@ -409,6 +418,7 @@ LocalPlayer.Idled:Connect(function()
 	end
 end)
 
+-- ═══════════ CLICK TELEPORT (Ctrl + T) ═══════════
 UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
 	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
@@ -425,12 +435,14 @@ end)
 LocalPlayer.CharacterAdded:Connect(function()
 	task.wait(0.5)
 	refreshRayFilter()
+	Original.WalkSpeed = nil -- recapture on fresh humanoid
+	Original.JumpPower = nil
 end)
 
 Players.PlayerRemoving:Connect(removeEsp)
 
 -- ═══════════ UI: WINDOW ═══════════
-local SCALE = IS_TOUCH and 1.25 or 1 -- bigger UI on touch devices
+local SCALE = IS_TOUCH and 1.25 or 1
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "Nova_" .. VERSION
@@ -480,7 +492,7 @@ local function setMenu(open)
 end
 local function toggleMenu() setMenu(not State.MenuOpen) end
 
--- ═══════════ UI: ORB (bigger on touch) ═══════════
+-- ═══════════ UI: ORB ═══════════
 local ORB_SIZE = IS_TOUCH and 48 or 34
 local orb = Instance.new("ImageButton")
 orb.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -529,7 +541,7 @@ do
 	RunService.RenderStepped:Connect(function()
 		if dragging then
 			local delta = UIS:GetMouseLocation() - startPt
-			if delta.Magnitude > 6 then moved = true end -- higher threshold for touch jitters
+			if delta.Magnitude > 6 then moved = true end
 			if moved then
 				orb.Position = UDim2.new(0, startPos.X.Offset + delta.X, 0, startPos.Y.Offset + delta.Y)
 			end
@@ -625,7 +637,7 @@ local function addToggle(label, key, callback)
 	btn.MouseButton1Click:Connect(function()
 		State[key] = not State[key]
 		refresh()
-		if callback then pcall(callback, State[key]) end
+		if callback then pcall(callback, State[key], State) end
 	end)
 end
 
@@ -714,29 +726,71 @@ local function addSlider(label, key, minV, maxV, callback)
 	end)
 end
 
--- ═══════════ TOGGLES ═══════════
-addToggle("ESP (boxes + names)", "ESP")
-addToggle("Tracers",             "Tracers")
+-- ═══════════ TOGGLES (with proper disable handlers) ═══════════
+addToggle("ESP (boxes + names)", "ESP", function(on)
+	if not on then hideAllEsp() end -- ghost fix
+end)
+addToggle("Tracers", "Tracers", function(on)
+	if not on then hideAllEsp() end
+end)
 addToggle("Team Check (green allies)", "TeamCheck")
-addToggle("ESP Wall Fade",       "WallFade")
+addToggle("ESP Wall Fade", "WallFade", function(on)
+	if not on then
+		for _, o in pairs(espDraw) do o.Blocked = false end
+	end
+end)
 addToggle("Aimbot (hold RMB / tap fire)", "Aimbot")
-addToggle("Fly",                 "Fly")
-addToggle("Noclip",              "Noclip")
-addToggle("Walk Speed",          "SpeedBoost")
-addToggle("Jump Boost",          "JumpBoost")
-addToggle("Infinite Jump",       "InfiniteJump")
-addToggle("Anti-AFK",            "AntiAFK")
-addToggle("Fullbright",          "Fullbright", function(on)
+addToggle("Fly", "Fly", function(off_or_on)
+	local on = off_or_on
+	if not on and _G.__NovaFlyHolder then
+		_G.__NovaFlyHolder.Visible = false
+		State.FlyUp, State.FlyDown = false, false
+		local root = getRoot(LocalPlayer.Character)
+		if root then root.AssemblyLinearVelocity = Vector3.zero end
+	end
+end)
+addToggle("Noclip", "Noclip", function(on)
+	if not on then -- restore collision on exit
+		local char = LocalPlayer.Character
+		if char then
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then
+					part.CanCollide = part.Name ~= "HumanoidRootPart"
+				end
+			end
+		end
+	end
+end)
+addToggle("Walk Speed", "SpeedBoost", function(on)
+	if on then captureOriginals()
+	else restoreDefaults() end
+end)
+addToggle("Jump Boost", "JumpBoost", function(on)
+	if on then captureOriginals()
+	else
+		local hum = getHum(LocalPlayer.Character)
+		if hum and Original.JumpPower then
+			hum.UseJumpPower = true
+			hum.JumpPower = Original.JumpPower
+		end
+	end
+end)
+addToggle("Infinite Jump", "InfiniteJump")
+addToggle("Anti-AFK", "AntiAFK")
+addToggle("Fullbright", "Fullbright", function(on)
 	if on then
+		captureOriginals()
 		Lighting.Brightness = 2.2
 		Lighting.ClockTime = 14
 		Lighting.FogEnd = 1e6
 		Lighting.GlobalShadows = false
 		Lighting.Ambient = Color3.fromRGB(140, 140, 140)
 	else
-		Lighting.Brightness = 1
-		Lighting.GlobalShadows = true
-		Lighting.Ambient = Color3.fromRGB(70, 70, 70)
+		for _, p in ipairs(LIGHT_PROPS) do
+			if Original.Lighting[p] ~= nil then
+				pcall(function() Lighting[p] = Original.Lighting[p] end)
+			end
+		end
 	end
 end)
 
@@ -746,13 +800,55 @@ addSlider("Aimbot Smoothing", "AimSmooth", 5, 95)
 addSlider("Fly Speed",        "FlySpeed",  20, 250)
 addSlider("Walk Speed Value", "WalkSpeed", 16, 250)
 
+-- ═══════════ FLY BUTTON VISIBILITY SYNC ═══════════
+task.spawn(function()
+	while true do
+		task.wait(0.3)
+		if _G.__NovaFlyHolder then
+			_G.__NovaFlyHolder.Visible = State.Fly
+		end
+	end
+end)
+
+-- ═══════════ FOV RING ═══════════
+task.spawn(function()
+	local ringGui = Instance.new("ScreenGui")
+	ringGui.Name = "Nova_FOV"
+	ringGui.ResetOnSpawn = false
+	ringGui.IgnoreGuiInset = true
+	pcall(function() ringGui.Parent = CoreGui end)
+	if not ringGui.Parent then ringGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+	local ring = Instance.new("Frame")
+	ring.AnchorPoint = Vector2.new(0.5, 0.5)
+	ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
+	ring.BackgroundTransparency = 1
+	ring.Visible = false
+	ring.Parent = ringGui
+	Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+	local rs = Instance.new("UIStroke")
+	rs.Color = ACCENT
+	rs.Thickness = 1.5
+	rs.Transparency = 0.4
+	rs.Parent = ring
+	_G.__NovaFovRing = ring
+
+	task.spawn(function()
+		while ringGui.Parent do
+			ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
+			task.wait(0.2)
+		end
+	end)
+end)
+
 -- ═══════════ BOOT ═══════════
+captureOriginals()
 setMenu(true)
 
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = IS_TOUCH and "Mobile mode · tap ⭑ for menu" or "Old aimbot back · fly fixed",
+		Text  = "Disable now restores defaults properly",
 		Duration = 6,
 	})
 end)
