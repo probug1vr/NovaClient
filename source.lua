@@ -1,12 +1,13 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.8.0)
---  Aimbot v2: velocity-stepped rotation, dead-zone,
---  AUTO-ADJUST while moving, target prediction
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.9.0)
+--  AIMBOT: engine ported from Exunys/Aimbot-V3 (CC0, credit
+--  Exunys) — sticky lock + mousemoverel native movement +
+--  MouseDeltaSensitivity lock. Nova wall check retained.
 --  Paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.8.0"
+local VERSION  = Manifest.version or "1.9.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -17,6 +18,7 @@ local Lighting     = game:GetService("Lighting")
 local VirtualUser  = game:GetService("VirtualUser")
 local Camera       = workspace.CurrentCamera
 local LocalPlayer  = Players.LocalPlayer
+local Mouse        = LocalPlayer:GetMouse()
 
 local CoreGui = (gethui and gethui()) or game:GetService("CoreGui")
 local IS_TOUCH = UIS.TouchEnabled and not UIS.KeyboardEnabled
@@ -26,11 +28,9 @@ local State = {
 	ESP          = false,
 	Tracers      = false,
 	Aimbot       = false,
-	AutoAdjust   = true,   -- NEW: auto-dampens aim while moving/turning
 	TeamCheck    = false,
-	AimSmooth    = 35,     -- slider 5..95 (higher = slower)
+	AimSmooth    = 35,   -- 5 = laser lock, 95 = gentle glide
 	AimFOV       = 120,
-	Prediction   = true,   -- NEW: lead moving targets
 	WallFade     = true,
 	Fly          = false,
 	FlySpeed     = 60,
@@ -66,6 +66,7 @@ end
 
 local ACCENT   = Color3.fromRGB(126, 87, 255)
 local FRIENDLY = Color3.fromRGB(72, 220, 144)
+local LOCKED_C = Color3.fromRGB(255, 150, 150)
 local OCCLUDED = Color3.fromRGB(130, 130, 145)
 
 -- ═══════════ HELPERS ═══════════
@@ -95,6 +96,149 @@ local function isFriendly(plr)
 	return State.TeamCheck and plr.Team ~= nil and plr.Team == LocalPlayer.Team
 end
 
+-- ═══════════════════════════════════════════════════════
+--  AIMBOT ENGINE — ported from Exunys/Aimbot-V3 (CC0 1.0)
+--  https://github.com/Exunys/Aimbot-V3 — credit Exunys.
+--  Adapted: Nova State/UI integration + Nova wall check.
+-- ═══════════════════════════════════════════════════════
+local mousemoverel = (typeof(mousemoverel) == "function" and mousemoverel)
+	or (typeof(Input) == "table" and Input and Input.MouseMove)
+	or nil
+
+local Aim = {
+	Locked           = nil,   -- sticky target (Player)
+	RequiredDistance = 2000,
+	ActiveTween      = nil,
+	SensCaptured     = false,
+}
+
+local function cancelLock()
+	Aim.Locked = nil
+	if Aim.ActiveTween then
+		Aim.ActiveTween:Cancel()
+		Aim.ActiveTween = nil
+	end
+	pcall(function() UIS.MouseDeltaSensitivity = 1 end)
+	Aim.SensCaptured = false
+end
+
+local function obscured(partPos)
+	-- Nova wall check: raycast cam→part; anything not belonging to
+	-- either character counts as blocking.
+	local rp = RaycastParams.new()
+	local bl = {}
+	if LocalPlayer.Character then bl[#bl + 1] = LocalPlayer.Character end
+	if Aim.Locked and Aim.Locked.Character then
+		for _, d in ipairs(Aim.Locked.Character:GetDescendants()) do bl[#bl + 1] = d end
+	end
+	rp.FilterDescendantsInstances = bl
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	local hit = workspace:Raycast(Camera.CFrame.Position, partPos - Camera.CFrame.Position, rp)
+	if hit then
+		local tgtChar = Aim.Locked and Aim.Locked.Character
+		local ownChar = LocalPlayer.Character
+		local inst = hit.Instance
+		local isOwn = ownChar and inst:IsDescendantOf(ownChar)
+		local isTgt = tgtChar and inst:IsDescendantOf(tgtChar)
+		return not (isOwn or isTgt)
+	end
+	return false
+end
+
+-- Port of Exunys GetClosestPlayer, with sticky-lock behavior
+local function getClosest(auxiliary)
+	if not Aim.Locked or auxiliary then
+		local best, bestDist = nil, State.AimFOV
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				local char = plr.Character
+				local head = getHead(char)
+				local hum  = getHum(char)
+				if head and hum and hum.Health > 0 and not isFriendly(plr) then
+					local pos = Camera:WorldToViewportPoint(head.Position)
+					if pos.Z > 0 then
+						local dist = (UIS:GetMouseLocation() - Vector2.new(pos.X, pos.Y)).Magnitude
+						if dist < bestDist then
+							best, bestDist = plr, dist
+						end
+					end
+				end
+			end
+		end
+
+		if best and obscured(getHead(best.Character).Position) then
+			best = nil
+		end
+
+		if not auxiliary and best then
+			Aim.Locked = best
+			Aim.RequiredDistance = bestDist
+		end
+		return best
+	end
+
+	-- sticky: drop the lock only when target escapes the FOV or dies
+	local char = Aim.Locked.Character
+	local head = getHead(char)
+	local hum  = getHum(char)
+	if not head or not hum or hum.Health <= 0 then
+		cancelLock()
+		return nil
+	end
+	local pos = Camera:WorldToViewportPoint(head.Position)
+	local dist = (UIS:GetMouseLocation() - Vector2.new(pos.X, pos.Y)).Magnitude
+	if dist > State.AimFOV then
+		cancelLock()
+		return nil
+	end
+	return Aim.Locked
+end
+
+-- Port of Exunys core lock step
+local function aimbotStep()
+	local locked = getClosest(false)
+	if not locked then return end
+
+	local char = locked.Character
+	local head = getHead(char)
+	if not head then cancelLock() return end
+	if obscured(head.Position) then
+		-- wall in the way: hold position (cam free) but keep the lock memory brief
+		return
+	end
+
+	local targetV3 = head.Position
+	local screen, onScreen = Camera:WorldToViewportPoint(targetV3)
+	local mouse = UIS:GetMouseLocation()
+
+	--平滑 mapping: AimSmooth 5..95 -> divisor 1..5 for mousemoverel, tween len 0..~1.4s for camera
+	local t = (State.AimSmooth - 5) / 90 -- 0..1
+
+	if mousemoverel then
+		-- NATIVE MODE: moves real mouse input. The game engine does the rest —
+		-- zero fighting with camera controllers. This is why Exunys feels clean.
+		local sens2 = 1 + t * 4 -- 1 (laser) .. 5 (gentle)
+		mousemoverel((screen.X - mouse.X) / sens2, (screen.Y - mouse.Y) / sens2)
+	else
+		-- CAMERA MODE: tween the camera, mute mouse influence during the tween
+		local duration = 0.1 + t * 1.3
+		if not Aim.SensCaptured then
+			pcall(function() UIS.MouseDeltaSensitivity = 0 end)
+			Aim.SensCaptured = true
+		end
+		if Aim.ActiveTween then
+			Aim.ActiveTween:Cancel()
+		end
+		Aim.ActiveTween = TweenService:Create(
+			Camera,
+			TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.Out),
+			{ CFrame = CFrame.new(Camera.CFrame.Position, targetV3) }
+		)
+		Aim.ActiveTween:Play()
+	end
+end
+-- ═══════════ END PORTED AIMBOT ENGINE ═══════════
+
 -- ═══════════ TRUE-FIT BOX ═══════════
 local CORNER_OFFSETS = {
 	Vector3.new( 1,  1,  1), Vector3.new( 1,  1, -1),
@@ -105,9 +249,7 @@ local CORNER_OFFSETS = {
 
 local function computeBoxScreen(char)
 	local cf, size
-	local ok = pcall(function()
-		cf, size = char:GetBoundingBox()
-	end)
+	local ok = pcall(function() cf, size = char:GetBoundingBox() end)
 	if not ok or not cf then
 		local root = getRoot(char)
 		if not root then return nil end
@@ -118,13 +260,10 @@ local function computeBoxScreen(char)
 	local minX, minY = math.huge, math.huge
 	local maxX, maxY = -math.huge, -math.huge
 	local sumX, sumY, count = 0, 0, 0
-	local anyVisible = false
 
 	for _, off in ipairs(CORNER_OFFSETS) do
-		local worldCorner = cf * (size * off)
-		local sp = Camera:WorldToViewportPoint(worldCorner)
+		local sp = Camera:WorldToViewportPoint(cf * (size * off))
 		if sp.Z > 0 then
-			anyVisible = true
 			sumX += sp.X; sumY += sp.Y; count += 1
 			if sp.X < minX then minX = sp.X end
 			if sp.Y < minY then minY = sp.Y end
@@ -133,15 +272,12 @@ local function computeBoxScreen(char)
 		end
 	end
 
-	if not anyVisible or count == 0 then return nil end
+	if count == 0 then return nil end
 	local cx, cy = sumX / count, sumY / count
 
 	local vp = Camera.ViewportSize
-	minX = math.clamp(minX, 0, vp.X)
-	maxX = math.clamp(maxX, 0, vp.X)
-	minY = math.clamp(minY, 0, vp.Y)
-	maxY = math.clamp(maxY, 0, vp.Y)
-
+	minX = math.clamp(minX, 0, vp.X); maxX = math.clamp(maxX, 0, vp.X)
+	minY = math.clamp(minY, 0, vp.Y); maxY = math.clamp(maxY, 0, vp.Y)
 	if (maxX - minX) < 2 then maxX = minX + 2 end
 	if (maxY - minY) < 4 then maxY = minY + 4 end
 
@@ -216,6 +352,7 @@ local function bindCharacter(plr, char)
 		hum.Died:Connect(function()
 			o.Alive = false
 			hideRow(o)
+			if Aim.Locked == plr then cancelLock() end
 		end)
 		hum.HealthChanged:Connect(function(hp)
 			if State.ESP and o.Alive and o.Box.Visible then
@@ -247,7 +384,10 @@ Players.PlayerAdded:Connect(function(plr)
 	end)
 end)
 
-Players.PlayerRemoving:Connect(removeEsp)
+Players.PlayerRemoving:Connect(function(plr)
+	if Aim.Locked == plr then cancelLock() end
+	removeEsp(plr)
+end)
 
 LocalPlayer.CharacterAdded:Connect(function()
 	task.wait(0.5)
@@ -278,109 +418,6 @@ task.spawn(function()
 	end
 end)
 
--- ═══════════ AIMBOT ENGINE v2 ═══════════
-local DEAD_ZONE_DEG = 0.4        -- below this error, don't touch the camera
-local prevLookVec = Camera.CFrame.LookVector
-local prevCamAngle = 0
-
--- signed angle between two vectors around Y
-local function angleBetweenY(a, b)
-	local dot = math.clamp(a:Dot(b), -1, 1)
-	local cross = a.X * b.Z - a.Z * b.X
-	return math.deg(math.atan2(cross, dot))
-end
-
-local function aimbotStep(dt, camPos)
-	-- ---- measure how fast the camera is being spun (user movement included)
-	local curLook = Camera.CFrame.LookVector
-	local instantSpin = math.abs(angleBetweenY(prevLookVec, curLook)) / math.max(dt, 0.001)
-	prevLookVec = curLook
-	-- smooth the measurement so one frame spike doesn't tank responsiveness
-	prevCamAngle += (instantSpin - prevCamAngle) * math.min(dt * 6, 1)
-
-	-- ---- measure own movement speed
-	local char = LocalPlayer.Character
-	local hum = getHum(char)
-	local moveSpeed = 0
-	if hum and char then
-		local root = getRoot(char)
-		if root then
-			moveSpeed = root.AssemblyLinearVelocity.Magnitude
-		end
-	end
-
-	-- ---- AUTO-ADJUST: responsiveness scale
-	-- base: slider 5..95  ->  baseRate 24..4 degrees/sec
-	local baseRate = 4 + (95 - State.AimSmooth) * (20 / 90)
-	local autoScale = 1
-	if State.AutoAdjust then
-		-- damp when moving fast or camera spinning hard
-		local movePenalty = math.clamp(moveSpeed / 60, 0, 0.55)   -- up to -55%
-		local spinPenalty = math.clamp(prevCamAngle / 240, 0, 0.4) -- up to -40%
-		autoScale = 1 - movePenalty - spinPenalty
-	end
-	local rate = baseRate * autoScale
-	if rate < 1.2 then rate = 1.2 end -- floor so aim still converges eventually
-
-	-- ---- acquire target
-	local mousePos = UIS:GetMouseLocation()
-	local best, bestDist = nil, State.AimFOV
-
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer then
-			local pchar = plr.Character
-			local head = getHead(pchar)
-			local phum = getHum(pchar)
-			if head and phum and phum.Health > 0 and not isFriendly(plr) then
-				local pos = Camera:WorldToViewportPoint(head.Position)
-				if pos.Z > 0 then
-					local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
-					if dist < bestDist then
-						best, bestDist = head, dist
-					end
-				end
-			end
-		end
-	end
-
-	if best and not isVisible(best.Position, best.Parent) then
-		best = nil
-	end
-	if not best then return end
-
-	-- ---- predicted aim point
-	local aimPos = best.Position
-	if State.Prediction then
-		local pchar = best.Parent
-		local proot = getRoot(pchar)
-		if proot then
-			local vel = proot.AssemblyLinearVelocity
-			local lead = (aimPos - camPos).Magnitude / 350 -- ~0.05-0.15s typical
-			local leadVec = Vector3.new(vel.X, 0, vel.Z) * lead * 0.5
-			aimPos = aimPos + leadVec
-		end
-	end
-
-	-- ---- compute needed rotation (yaw + pitch separately, clamped)
-	local toTarget = (aimPos - camPos)
-	local goalCF = CFrame.lookAt(camPos, aimPos)
-
-	local curCF = Camera.CFrame
-	local yawErr = angleBetweenY(curCF.LookVector, goalCF.LookVector)
-	local pitchErr = math.deg(math.asin(math.clamp(goalCF.LookVector.Y - curCF.LookVector.Y, -1, 1)))
-
-	local totalErr = math.sqrt(yawErr * yawErr + pitchErr * pitchErr)
-	if totalErr < DEAD_ZONE_DEG then return end -- settled: hands off the camera
-
-	-- ---- step at most `rate` degrees this frame (no overshoot ever)
-	local maxStep = rate * dt
-	local frac = math.min(maxStep / totalErr, 1)
-
-	local newYaw = angleBetweenY(Vector3.zAxis, Vector3.zAxis) -- placeholder not needed
-	local stepCF = curCF:Lerp(goalCF, frac)
-	Camera.CFrame = CFrame.new(camPos) * stepCF.Rotation
-end
-
 -- ═══════════ RENDER LOOP ═══════════
 RunService.RenderStepped:Connect(function(deltaTime)
 	local camPos = Camera.CFrame.Position
@@ -399,10 +436,6 @@ RunService.RenderStepped:Connect(function(deltaTime)
 
 			if wantEsp and char and o.Alive and o.Bound == char then
 				local root = getRoot(char)
-				if root and o.Bound ~= char then
-					bindCharacter(plr, char)
-				end
-
 				local hum = getHum(char)
 				local aliveByHp
 				if hum then
@@ -415,18 +448,18 @@ RunService.RenderStepped:Connect(function(deltaTime)
 					local minX, minY, maxX, maxY, cx, cy = computeBoxScreen(char)
 
 					if minX then
-						local w = maxX - minX
-						local h = maxY - minY
 						local friendly = isFriendly(plr)
 						local baseColor = friendly and FRIENDLY or ACCENT
+						local isLocked = (Aim.Locked == plr)
+						local boxColor = isLocked and LOCKED_C or baseColor
 
-						o.Box.Size     = Vector2.new(w, h)
+						o.Box.Size     = Vector2.new(maxX - minX, maxY - minY)
 						o.Box.Position = Vector2.new(minX, minY)
-						o.Box.Color    = o.Blocked and OCCLUDED or baseColor
+						o.Box.Color    = o.Blocked and OCCLUDED or boxColor
 						o.Box.Transparency = 1
 						o.Box.Visible  = true
 
-						o.Name.Text = plr.DisplayName .. (friendly and " ●" or "")
+						o.Name.Text = plr.DisplayName .. (friendly and " ●" or "") .. (isLocked and " ⊙" or "")
 						o.Name.Position = Vector2.new(cx, minY - 16)
 						o.Name.Visible = true
 
@@ -437,7 +470,7 @@ RunService.RenderStepped:Connect(function(deltaTime)
 						if State.Tracers then
 							o.Tracer.From = Vector2.new(vpX / 2, vpY)
 							o.Tracer.To   = Vector2.new(cx, maxY)
-							o.Tracer.Color = baseColor
+							o.Tracer.Color = boxColor
 							o.Tracer.Transparency = 1
 							o.Tracer.Visible = true
 						else
@@ -459,16 +492,21 @@ RunService.RenderStepped:Connect(function(deltaTime)
 		if not plr.Parent then removeEsp(plr) end
 	end
 
-	-- ---------- AIMBOT ----------
+	-- ---------- AIMBOT (ported Exunys engine) ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
-		aimbotStep(deltaTime, camPos)
+		aimbotStep()
+	else
+		if Aim.Locked then cancelLock() end
 	end
 
-	-- ---------- FOV RING ----------
+	-- ---------- FOV RING (red when locked, Exunys behavior) ----------
 	if _G.__NovaFovRing then
 		local mp = UIS:GetMouseLocation()
 		_G.__NovaFovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
 		_G.__NovaFovRing.Visible = State.Aimbot
+		pcall(function()
+			_G.__NovaFovRing.UIStroke.Color = (Aim.Locked and LOCKED_C) or ACCENT
+		end)
 	end
 
 	-- ---------- FLY ----------
@@ -564,8 +602,8 @@ end)
 UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
 	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
-		local mouse = UIS:GetMouseLocation()
-		local ray = Camera:ViewportPointToRay(mouse.X, mouse.Y)
+		local mouseLoc = UIS:GetMouseLocation()
+		local ray = Camera:ViewportPointToRay(mouseLoc.X, mouseLoc.Y)
 		local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, rayParams)
 		local root = getRoot(LocalPlayer.Character)
 		if hit and root then
@@ -636,7 +674,7 @@ gui.Parent = CoreGui
 local main = Instance.new("Frame")
 main.AnchorPoint = Vector2.new(0, 0.5)
 main.Position = UDim2.new(0, 20, 0.5, 0)
-main.Size = UDim2.fromOffset(250 * SCALE, 520 * SCALE)
+main.Size = UDim2.fromOffset(250 * SCALE, 500 * SCALE)
 main.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
 main.BackgroundTransparency = 0.05
 main.Active = true
@@ -918,9 +956,9 @@ addToggle("ESP Wall Fade", "WallFade", function(on)
 		for _, o in pairs(espDraw) do o.Blocked = false end
 	end
 end)
-addToggle("Aimbot (hold RMB / tap fire)", "Aimbot")
-addToggle("Aimbot Auto-Adjust (moving)", "AutoAdjust")
-addToggle("Aimbot Prediction (lead movers)", "Prediction")
+addToggle("Aimbot (hold RMB)", "Aimbot", function(on)
+	if not on then cancelLock() end
+end)
 addToggle("Fly", "Fly", function(on)
 	if not on and _G.__NovaFlyHolder then
 		_G.__NovaFlyHolder.Visible = false
@@ -1026,9 +1064,9 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Aimbot v2: auto-adjust + no glide jitter",
+		Text  = "Exunys-grade aimbot engine installed",
 		Duration = 6,
 	})
 end)
 
-print("[NOVA] v" .. VERSION .. " loaded. touch=" .. tostring(IS_TOUCH) .. " drawing=" .. tostring(hasDrawing))
+print("[NOVA] v" .. VERSION .. " loaded. mousemoverel=" .. tostring(mousemoverel ~= nil) .. " drawing=" .. tostring(hasDrawing))
