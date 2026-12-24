@@ -1,12 +1,12 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.5.0)
---  FIXES: proper disable/restore for every feature ·
---  WalkSpeed enforced every frame · ESP ghost-fix
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.6.0)
+--  NEW: event-driven ESP lifecycle (join/death/respawn
+--  tracked instantly) + live HP in nametags
 --  Paste this file WHOLE. Never edit fragments.
---╾──────────────────────────────────────╼
+--╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.5.0"
+local VERSION  = Manifest.version or "1.6.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -45,12 +45,7 @@ local State = {
 	FlyDown      = false,
 }
 
--- originals captured on first enable, restored on disable
-local Original = {
-	WalkSpeed = nil,
-	JumpPower = nil,
-	Lighting  = {},
-}
+local Original = { WalkSpeed = nil, JumpPower = nil, Lighting = {} }
 local LIGHT_PROPS = {"Brightness", "ClockTime", "FogEnd", "GlobalShadows", "Ambient"}
 
 local function captureOriginals()
@@ -70,6 +65,7 @@ end
 local ACCENT   = Color3.fromRGB(126, 87, 255)
 local FRIENDLY = Color3.fromRGB(72, 220, 144)
 local OCCLUDED = Color3.fromRGB(130, 130, 145)
+local DEADC    = Color3.fromRGB(90, 90, 100)
 
 -- ═══════════ HELPERS ═══════════
 local function getRoot(char)
@@ -98,9 +94,10 @@ local function isFriendly(plr)
 	return State.TeamCheck and plr.Team ~= nil and plr.Team == LocalPlayer.Team
 end
 
--- ═══════════ ESP (Drawing lib) ═══════════
+-- ═══════════ ESP DRAWING OBJECTS ═══════════
 local hasDrawing = (typeof(Drawing) == "table")
-local espDraw = {}
+local espDraw = {}  -- [player] = {Box, Name, Dist, Tracer, Blocked, Alive, Bound}
+                    -- Bound = which Character the row is hooked to
 
 local function newDrawing(kind, props)
 	if not hasDrawing then return nil end
@@ -132,11 +129,8 @@ local function removeEsp(plr)
 	end
 end
 
--- FORCE-HIDE EVERYTHING (called when ESP toggles OFF — kills ghosts)
 local function hideAllEsp()
-	for plr, o in pairs(espDraw) do
-		hideRow(o)
-	end
+	for _, o in pairs(espDraw) do hideRow(o) end
 end
 
 local function getEsp(plr)
@@ -148,10 +142,72 @@ local function getEsp(plr)
 		Dist    = newDrawing("Text",   { Size = IS_TOUCH and 14 or 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
 		Tracer  = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
 		Blocked = false,
+		Alive   = false,
+		Bound   = nil,
 	}
 	espDraw[plr] = o
 	return o
 end
+
+-- ═══════════ CHARACTER LIFECYCLE HOOKS ═══════════
+-- Called on join AND on every respawn. Instant, event-driven — no polling.
+local function bindCharacter(plr, char)
+	local o = getEsp(plr)
+	o.Bound = char
+	o.Alive = true
+	o.Blocked = false
+
+	local hum = char:WaitForChild("Humanoid", 10)
+	if hum then
+		o.Alive = hum.Health > 0
+		hum.Died:Connect(function()
+			-- death: visually marked + box hidden until respawn
+			o.Alive = false
+			hideRow(o)
+		end)
+		-- live HP into the name tag (lightweight)
+		hum.HealthChanged:Connect(function(hp)
+			if State.ESP and o.Alive then
+				o.Name.Text = ("%s · %d%%"):format(plr.DisplayName, math.floor(hp / math.max(hum.MaxHealth, 1) * 100 + 0.5))
+			end
+		end)
+	end
+end
+
+-- hook every existing player + all future joins
+for _, plr in ipairs(Players:GetPlayers()) do
+	if plr ~= LocalPlayer then
+		if plr.Character then
+			task.spawn(bindCharacter, plr, plr.Character)
+		end
+		plr.CharacterAdded:Connect(function(char)
+			task.wait(0.1)
+			bindCharacter(plr, char)
+		end)
+	end
+end
+
+Players.PlayerAdded:Connect(function(plr)
+	if plr == LocalPlayer then return end
+	getEsp(plr) -- reserve row instantly
+	if plr.Character then
+		task.spawn(bindCharacter, plr, plr.Character)
+	end
+	plr.CharacterAdded:Connect(function(char)
+		task.wait(0.1)
+		bindCharacter(plr, char)
+	end)
+end)
+
+Players.PlayerRemoving:Connect(removeEsp)
+
+-- safety: refresh world-ray filter on own respawn + recapture stats
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.5)
+	refreshRayFilter()
+	Original.WalkSpeed = nil
+	Original.JumpPower = nil
+end)
 
 -- ═══════════ WALL FADE SIDE LOOP ═══════════
 task.spawn(function()
@@ -160,17 +216,237 @@ task.spawn(function()
 		if State.ESP and State.WallFade and hasDrawing then
 			refreshRayFilter()
 			for plr, o in pairs(espDraw) do
-				local char = plr.Character
-				local root = getRoot(char)
-				local hum = getHum(char)
-				if root and hum and hum.Health > 0 then
-					o.Blocked = not isVisible(root.Position, char)
+				if o.Alive then
+					local root = getRoot(plr.Character)
+					if root then
+						o.Blocked = not isVisible(root.Position, plr.Character)
+					end
 				else
 					o.Blocked = false
 				end
 			end
 		else
 			for _, o in pairs(espDraw) do o.Blocked = false end
+		end
+	end
+end)
+
+-- ═══════════ RENDER LOOP ═══════════
+RunService.RenderStepped:Connect(function(deltaTime)
+	local camPos = Camera.CFrame.Position
+	local tanFov = math.tan(math.rad(Camera.FieldOfView * 0.5))
+	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
+	local wantEsp = State.ESP and hasDrawing
+
+	-- ---------- ESP ----------
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			local char = plr.Character
+			local root = getRoot(char)
+			local o = getEsp(plr)
+
+			-- rebind if character swapped without event (edge cases)
+			if wantEsp and root and o.Bound ~= char then
+				bindCharacter(plr, char)
+			end
+
+			-- DEAD or no character → hide fully (death reflects instantly)
+			if wantEsp and root and o.Alive then
+				local pos, on = Camera:WorldToViewportPoint(root.Position)
+				if pos.Z > 0 and on then
+					local hum = getHum(char)
+					if hum and hum.Health <= 0 then
+						o.Alive = false
+						hideRow(o)
+					else
+						local scale = 1 / (pos.Z * tanFov * 2) * 100
+						local w = math.max(5, math.floor(4.2 * scale))
+						local h = math.max(8, math.floor(6.4 * scale))
+						local friendly = isFriendly(plr)
+						local baseColor = friendly and FRIENDLY or ACCENT
+
+						o.Box.Size     = Vector2.new(w, h)
+						o.Box.Position = Vector2.new(pos.X - w / 2, pos.Y - h / 2)
+						o.Box.Color    = o.Blocked and OCCLUDED or baseColor
+						o.Box.Transparency = 1
+						o.Box.Visible  = true
+
+						-- keep name fresh even without HealthChanged firing
+						if not o.Name.Text:find(plr.DisplayName) then
+							o.Name.Text = plr.DisplayName
+						end
+						o.Name.Position = Vector2.new(pos.X, pos.Y - h / 2 - 20)
+						o.Name.Visible = true
+
+						o.Dist.Text = math.floor((camPos - root.Position).Magnitude + 0.5) .. "m"
+						o.Dist.Position = Vector2.new(pos.X, pos.Y - h / 2 - 38)
+						o.Dist.Visible = true
+
+						if State.Tracers then
+							o.Tracer.From = Vector2.new(vpX / 2, vpY)
+							o.Tracer.To   = Vector2.new(pos.X, pos.Y + h / 2)
+							o.Tracer.Color = baseColor
+							o.Tracer.Transparency = 1
+							o.Tracer.Visible = true
+						else
+							o.Tracer.Visible = false
+						end
+					end
+				else
+					hideRow(o)
+				end
+			else
+				hideRow(o)
+			end
+		end
+	end
+
+	-- players who LEFT: purge their drawings
+	for plr, o in pairs(espDraw) do
+		if not plr.Parent then
+			removeEsp(plr)
+		end
+	end
+
+	-- ---------- AIMBOT ----------
+	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		local mousePos = UIS:GetMouseLocation()
+		local best, bestDist = nil, State.AimFOV
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				local char = plr.Character
+				local head = getHead(char)
+				local hum  = getHum(char)
+				if head and hum and hum.Health > 0 and not isFriendly(plr) then
+					local pos, onScreen = Camera:WorldToViewportPoint(head.Position)
+					if onScreen then
+						local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
+						if dist < bestDist then
+							best, bestDist = head, dist
+						end
+					end
+				end
+			end
+		end
+
+		if best and not isVisible(best.Position, best.Parent) then
+			best = nil
+		end
+
+		if best then
+			local alpha = math.clamp(1 - (State.AimSmooth / 100), 0.05, 1)
+			local goal = CFrame.lookAt(camPos, best.Position)
+			Camera.CFrame = Camera.CFrame:Lerp(goal, alpha)
+		end
+	end
+
+	-- ---------- FOV RING ----------
+	if _G.__NovaFovRing then
+		local mp = UIS:GetMouseLocation()
+		_G.__NovaFovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
+		_G.__NovaFovRing.Visible = State.Aimbot
+	end
+
+	-- ---------- FLY ----------
+	if State.Fly then
+		local char = LocalPlayer.Character
+		local root = getRoot(char)
+		local hum = getHum(char)
+		if root and hum then
+			local camCF = Camera.CFrame
+			local move = Vector3.zero
+			if UIS:IsKeyDown(Enum.KeyCode.W) then move += camCF.LookVector end
+			if UIS:IsKeyDown(Enum.KeyCode.S) then move -= camCF.LookVector end
+			if UIS:IsKeyDown(Enum.KeyCode.A) then move -= camCF.RightVector end
+			if UIS:IsKeyDown(Enum.KeyCode.D) then move += camCF.RightVector end
+			if UIS:IsKeyDown(Enum.KeyCode.Space) or State.FlyUp then move += Vector3.yAxis end
+			if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or State.FlyDown then move -= Vector3.yAxis end
+
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+
+			if move.Magnitude > 0 then
+				root.CFrame = root.CFrame + (move.Unit * State.FlySpeed * deltaTime)
+			end
+
+			local rot = root.CFrame.Rotation
+			local yaw = math.atan2(-rot.LookVector.X, -rot.LookVector.Z)
+			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
+		end
+	end
+end)
+
+-- ═══════════ ENFORCE / RESTORE ═══════════
+RunService.Stepped:Connect(function()
+	local char = LocalPlayer.Character
+	local hum = getHum(char)
+	if not hum then return end
+
+	if State.Noclip and char then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+	end
+
+	if State.SpeedBoost then
+		if not Original.WalkSpeed and hum.WalkSpeed ~= State.WalkSpeed then
+			Original.WalkSpeed = hum.WalkSpeed
+		end
+		hum.WalkSpeed = State.WalkSpeed
+	end
+
+	if State.JumpBoost then
+		if not Original.JumpPower then
+			Original.JumpPower = hum.UseJumpPower and hum.JumpPower or 50
+		end
+		hum.UseJumpPower = true
+		hum.JumpPower = State.JumpPower
+	end
+end)
+
+local function restoreDefaults()
+	local hum = getHum(LocalPlayer.Character)
+	if hum then
+		hum.WalkSpeed = Original.WalkSpeed or 16
+		if Original.JumpPower then
+			hum.UseJumpPower = true
+			hum.JumpPower = Original.JumpPower
+		end
+	end
+	Original.WalkSpeed = nil
+	Original.JumpPower = nil
+end
+
+for _, prop in ipairs(LIGHT_PROPS) do
+	pcall(function() Original.Lighting[prop] = Original.Lighting[prop] or Lighting[prop] end)
+end
+
+UIS.JumpRequest:Connect(function()
+	if State.InfiniteJump then
+		local hum = getHum(LocalPlayer.Character)
+		if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+	end
+end)
+
+LocalPlayer.Idled:Connect(function()
+	if State.AntiAFK then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)
+
+UIS.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
+		local mouse = UIS:GetMouseLocation()
+		local ray = Camera:ViewportPointToRay(mouse.X, mouse.Y)
+		local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, rayParams)
+		local root = getRoot(LocalPlayer.Character)
+		if hit and root then
+			root.CFrame = CFrame.new(hit.Position + Vector3.new(0, 4, 0))
 		end
 	end
 end)
@@ -213,7 +489,6 @@ task.spawn(function()
 
 	local btnUp   = makeBtn("▲", 0)
 	local btnDown = makeBtn("▼", 74)
-
 	btnUp.MouseButton1Down:Connect(function()   State.FlyUp = true   end)
 	btnUp.MouseButton1Up:Connect(function()     State.FlyUp = false  end)
 	btnUp.MouseLeave:Connect(function()         State.FlyUp = false  end)
@@ -223,223 +498,6 @@ task.spawn(function()
 
 	_G.__NovaFlyHolder = holder
 end)
-
--- ═══════════ RENDER LOOP ═══════════
-RunService.RenderStepped:Connect(function(deltaTime)
-	local camPos = Camera.CFrame.Position
-	local tanFov = math.tan(math.rad(Camera.FieldOfView * 0.5))
-	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
-	local wantEsp = State.ESP and hasDrawing
-
-	-- ---------- ESP ----------
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer then
-			local char = plr.Character
-			local root = getRoot(char)
-			local o = getEsp(plr)
-
-			if wantEsp and root then
-				local pos, on = Camera:WorldToViewportPoint(root.Position)
-				if pos.Z > 0 and on then
-					local scale = 1 / (pos.Z * tanFov * 2) * 100
-					local w = math.max(5, math.floor(4.2 * scale))
-					local h = math.max(8, math.floor(6.4 * scale))
-					local hum = getHum(char)
-					local alive = hum ~= nil and hum.Health > 0
-					local friendly = isFriendly(plr)
-					local baseColor = friendly and FRIENDLY or ACCENT
-
-					o.Box.Size     = Vector2.new(w, h)
-					o.Box.Position = Vector2.new(pos.X - w / 2, pos.Y - h / 2)
-					o.Box.Color    = (alive and (o.Blocked and OCCLUDED or baseColor)) or Color3.fromRGB(90, 90, 100)
-					o.Box.Transparency = 1
-					o.Box.Visible  = true
-
-					o.Name.Text = plr.DisplayName .. (friendly and " ●" or "")
-					o.Name.Position = Vector2.new(pos.X, pos.Y - h / 2 - 20)
-					o.Name.Visible = alive
-
-					o.Dist.Text = math.floor((camPos - root.Position).Magnitude + 0.5) .. "m"
-					o.Dist.Position = Vector2.new(pos.X, pos.Y - h / 2 - 38)
-					o.Dist.Visible = alive
-
-					if State.Tracers then
-						o.Tracer.From = Vector2.new(vpX / 2, vpY)
-						o.Tracer.To   = Vector2.new(pos.X, pos.Y + h / 2)
-						o.Tracer.Color = baseColor
-						o.Tracer.Transparency = 1
-						o.Tracer.Visible = alive
-					else
-						o.Tracer.Visible = false
-					end
-				else
-					hideRow(o)
-				end
-			else
-				hideRow(o)
-			end
-		end
-	end
-
-	-- ---------- AIMBOT (v1.2.0 logic preserved) ----------
-	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
-		local mousePos = UIS:GetMouseLocation()
-		local best, bestDist = nil, State.AimFOV
-
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr ~= LocalPlayer then
-				local char = plr.Character
-				local head = getHead(char)
-				local hum  = getHum(char)
-				if head and hum and hum.Health > 0 and not isFriendly(plr) then
-					local pos, onScreen = Camera:WorldToViewportPoint(head.Position)
-					if onScreen then
-						local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
-						if dist < bestDist then
-							best, bestDist = head, dist
-						end
-					end
-				end
-			end
-		end
-
-		if best and not isVisible(best.Position, best.Parent) then
-			best = nil
-		end
-
-		if best then
-			local alpha = math.clamp(1 - (State.AimSmooth / 100), 0.05, 1)
-			local goal = CFrame.lookAt(camPos, best.Position)
-			Camera.CFrame = Camera.CFrame:Lerp(goal, alpha)
-		end
-	end
-
-	-- ---------- FOV RING ----------
-	if _G.__NovaFovRing then
-		local mp = UIS:GetMouseLocation()
-		_G.__NovaFovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
-		_G.__NovaFovRing.Visible = State.Aimbot
-	end
-
-	-- ---------- FLY (CFrame-based) ----------
-	if State.Fly then
-		local char = LocalPlayer.Character
-		local root = getRoot(char)
-		local hum = getHum(char)
-		if root and hum then
-			local camCF = Camera.CFrame
-			local move = Vector3.zero
-			if UIS:IsKeyDown(Enum.KeyCode.W) then move += camCF.LookVector end
-			if UIS:IsKeyDown(Enum.KeyCode.S) then move -= camCF.LookVector end
-			if UIS:IsKeyDown(Enum.KeyCode.A) then move -= camCF.RightVector end
-			if UIS:IsKeyDown(Enum.KeyCode.D) then move += camCF.RightVector end
-			if UIS:IsKeyDown(Enum.KeyCode.Space) or State.FlyUp then move += Vector3.yAxis end
-			if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or State.FlyDown then move -= Vector3.yAxis end
-
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-
-			if move.Magnitude > 0 then
-				root.CFrame = root.CFrame + (move.Unit * State.FlySpeed * deltaTime)
-			end
-
-			local rot = root.CFrame.Rotation
-			local yaw = math.atan2(-rot.LookVector.X, -rot.LookVector.Z)
-			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
-		end
-	end
-end)
-
--- ═══════════ ENFORCE + RESTORE LOOP (runs every frame — wins the race vs games) ═══════════
-RunService.Stepped:Connect(function()
-	local char = LocalPlayer.Character
-	local hum = getHum(char)
-	if not hum then return end
-
-	-- noclip
-	if State.Noclip and char then
-		for _, part in ipairs(char:GetDescendants()) do
-			if part:IsA("BasePart") and part.CanCollide then
-				part.CanCollide = false
-			end
-		end
-	end
-
-	-- walk speed: capture → enforce
-	if State.SpeedBoost then
-		if not Original.WalkSpeed and hum.WalkSpeed ~= State.WalkSpeed then
-			Original.WalkSpeed = hum.WalkSpeed
-		end
-		hum.WalkSpeed = State.WalkSpeed
-	end
-
-	-- jump power: capture → enforce
-	if State.JumpBoost then
-		if not Original.JumpPower then
-			Original.JumpPower = hum.UseJumpPower and hum.JumpPower or 50
-		end
-		hum.UseJumpPower = true
-		hum.JumpPower = State.JumpPower
-	end
-end)
-
--- ═══════════ RESTORE ON DISABLE ═══════════
-local function restoreDefaults()
-	local hum = getHum(LocalPlayer.Character)
-	if hum then
-		hum.WalkSpeed = Original.WalkSpeed or 16
-		if Original.JumpPower then
-			hum.UseJumpPower = true
-			hum.JumpPower = Original.JumpPower
-		end
-	end
-	Original.WalkSpeed = nil
-	Original.JumpPower = nil
-end
-
-for _, prop in ipairs(LIGHT_PROPS) do
-	-- rebuild Lighting originals early so Fullbright-off works even before first toggle
-	pcall(function() Original.Lighting[prop] = Original.Lighting[prop] or Lighting[prop] end)
-end
-
--- ═══════════ INFINITE JUMP ═══════════
-UIS.JumpRequest:Connect(function()
-	if State.InfiniteJump then
-		local hum = getHum(LocalPlayer.Character)
-		if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
-	end
-end)
-
--- ═══════════ ANTI-AFK ═══════════
-LocalPlayer.Idled:Connect(function()
-	if State.AntiAFK then
-		VirtualUser:CaptureController()
-		VirtualUser:ClickButton2(Vector2.new())
-	end
-end)
-
--- ═══════════ CLICK TELEPORT (Ctrl + T) ═══════════
-UIS.InputBegan:Connect(function(input, gpe)
-	if gpe then return end
-	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
-		local mouse = UIS:GetMouseLocation()
-		local ray = Camera:ViewportPointToRay(mouse.X, mouse.Y)
-		local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, rayParams)
-		local root = getRoot(LocalPlayer.Character)
-		if hit and root then
-			root.CFrame = CFrame.new(hit.Position + Vector3.new(0, 4, 0))
-		end
-	end
-end)
-
-LocalPlayer.CharacterAdded:Connect(function()
-	task.wait(0.5)
-	refreshRayFilter()
-	Original.WalkSpeed = nil -- recapture on fresh humanoid
-	Original.JumpPower = nil
-end)
-
-Players.PlayerRemoving:Connect(removeEsp)
 
 -- ═══════════ UI: WINDOW ═══════════
 local SCALE = IS_TOUCH and 1.25 or 1
@@ -492,7 +550,6 @@ local function setMenu(open)
 end
 local function toggleMenu() setMenu(not State.MenuOpen) end
 
--- ═══════════ UI: ORB ═══════════
 local ORB_SIZE = IS_TOUCH and 48 or 34
 local orb = Instance.new("ImageButton")
 orb.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -549,7 +606,6 @@ do
 	end)
 end
 
--- ═══════════ UI: WINDOW DRAG ═══════════
 do
 	local dragging, startPt, startPos = false, nil, nil
 	header.InputBegan:Connect(function(input)
@@ -726,9 +782,9 @@ local function addSlider(label, key, minV, maxV, callback)
 	end)
 end
 
--- ═══════════ TOGGLES (with proper disable handlers) ═══════════
+-- ═══════════ TOGGLES ═══════════
 addToggle("ESP (boxes + names)", "ESP", function(on)
-	if not on then hideAllEsp() end -- ghost fix
+	if not on then hideAllEsp() end
 end)
 addToggle("Tracers", "Tracers", function(on)
 	if not on then hideAllEsp() end
@@ -740,8 +796,7 @@ addToggle("ESP Wall Fade", "WallFade", function(on)
 	end
 end)
 addToggle("Aimbot (hold RMB / tap fire)", "Aimbot")
-addToggle("Fly", "Fly", function(off_or_on)
-	local on = off_or_on
+addToggle("Fly", "Fly", function(on)
 	if not on and _G.__NovaFlyHolder then
 		_G.__NovaFlyHolder.Visible = false
 		State.FlyUp, State.FlyDown = false, false
@@ -750,7 +805,7 @@ addToggle("Fly", "Fly", function(off_or_on)
 	end
 end)
 addToggle("Noclip", "Noclip", function(on)
-	if not on then -- restore collision on exit
+	if not on then
 		local char = LocalPlayer.Character
 		if char then
 			for _, part in ipairs(char:GetDescendants()) do
@@ -762,8 +817,7 @@ addToggle("Noclip", "Noclip", function(on)
 	end
 end)
 addToggle("Walk Speed", "SpeedBoost", function(on)
-	if on then captureOriginals()
-	else restoreDefaults() end
+	if on then captureOriginals() else restoreDefaults() end
 end)
 addToggle("Jump Boost", "JumpBoost", function(on)
 	if on then captureOriginals()
@@ -800,7 +854,7 @@ addSlider("Aimbot Smoothing", "AimSmooth", 5, 95)
 addSlider("Fly Speed",        "FlySpeed",  20, 250)
 addSlider("Walk Speed Value", "WalkSpeed", 16, 250)
 
--- ═══════════ FLY BUTTON VISIBILITY SYNC ═══════════
+-- ═══════════ FLY BTN SYNC + FOV RING ═══════════
 task.spawn(function()
 	while true do
 		task.wait(0.3)
@@ -810,7 +864,6 @@ task.spawn(function()
 	end
 end)
 
--- ═══════════ FOV RING ═══════════
 task.spawn(function()
 	local ringGui = Instance.new("ScreenGui")
 	ringGui.Name = "Nova_FOV"
@@ -848,7 +901,7 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Disable now restores defaults properly",
+		Text  = "Live ESP: joins/deaths tracked instantly",
 		Duration = 6,
 	})
 end)
