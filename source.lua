@@ -1,13 +1,12 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.2.0)
---  Drawing-based ESP (fast, Potassium-proof) · aimbot has
---  wall check BUILT-IN · no per-frame raycasts
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.3.0)
+--  NEW: sliders (FOV/Smoothing/FlySpeed/WalkSpeed) · Team Check
 --  Menu keys: RightShift | Insert | End | tap the ⭑ orb
 --  Paste this file WHOLE. Never edit fragments.
---╾──────────────────────────────────────╼
+--╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.2.0"
+local VERSION  = Manifest.version or "1.3.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -23,17 +22,18 @@ local CoreGui = (gethui and gethui()) or game:GetService("CoreGui")
 
 -- ═══════════ STATE ═══════════
 local State = {
-	ESP          = false,   -- master: boxes + names
+	ESP          = false,
 	Tracers      = false,
-	Aimbot       = false,   -- wall check is built-in now
-	AimSmooth    = 0.35,
-	AimFOV       = 120,
-	WallFade     = true,    -- ESP gray-out when occluded
+	Aimbot       = false,
+	TeamCheck    = false,
+	AimSmooth    = 0.35,   -- 0.1 = snappy, 0.9 = floaty (slider 10..90)
+	AimFOV       = 120,    -- slider 30..400
+	WallFade     = true,
 	Fly          = false,
-	FlySpeed     = 60,
+	FlySpeed     = 60,     -- slider 20..250
 	Noclip       = false,
 	SpeedBoost   = false,
-	WalkSpeed    = 32,
+	WalkSpeed    = 32,     -- slider 16..250
 	JumpBoost    = false,
 	JumpPower    = 85,
 	InfiniteJump = false,
@@ -43,25 +43,22 @@ local State = {
 }
 
 local ACCENT   = Color3.fromRGB(126, 87, 255)
+local FRIENDLY = Color3.fromRGB(72, 220, 144)
 local OCCLUDED = Color3.fromRGB(130, 130, 145)
 
 -- ═══════════ SMALL HELPERS ═══════════
 local function getRoot(char)
 	return char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
 end
-
 local function getHum(char)
 	return char and char:FindFirstChildOfClass("Humanoid")
 end
-
 local function getHead(char)
 	return char and (char:FindFirstChild("Head") or char:FindFirstChild("UpperTorso"))
 end
 
--- Shared, reused raycast params (created ONCE, never per frame per player)
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
-
 local function refreshRayFilter()
 	rayParams.FilterDescendantsInstances = {LocalPlayer.Character}
 end
@@ -72,9 +69,16 @@ local function isVisible(position, targetChar)
 	return not hit or hit.Instance:IsDescendantOf(targetChar)
 end
 
--- ═══════════ ESP OBJECTS (Drawing lib — proven working on Potassium) ═══════════
+-- ═══════════ TEAM CHECK ═══════════
+local function isFriendly(plr)
+	if not State.TeamCheck then return false end
+	if plr.Team == nil then return false end
+	return plr.Team == LocalPlayer.Team
+end
+
+-- ═══════════ ESP (Drawing lib) ═══════════
 local hasDrawing = (typeof(Drawing) == "table")
-local espDraw = {}   -- [player] = {Box, Name, Dist, Tracer, Blocked}
+local espDraw = {}
 
 local function newDrawing(kind, props)
 	if not hasDrawing then return nil end
@@ -101,19 +105,18 @@ local function getEsp(plr)
 	local o = espDraw[plr]
 	if o then return o end
 	o = {
-		Box    = newDrawing("Square", { Thickness = 2, Filled = false, Color = ACCENT, Transparency = 1 }),
-		Name   = newDrawing("Text",   { Size = 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
-		Dist   = newDrawing("Text",   { Size = 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
-		Tracer = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
+		Box     = newDrawing("Square", { Thickness = 2, Filled = false, Color = ACCENT, Transparency = 1 }),
+		Name    = newDrawing("Text",   { Size = 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
+		Dist    = newDrawing("Text",   { Size = 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
+		Tracer  = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
 		Blocked = false,
 	}
 	espDraw[plr] = o
 	return o
 end
 
--- ═══════════ FAST PROJECT CACHE ═══════════
--- Compute per-player screen data ONCE per frame, reused by ESP + aimbot + tracers
-local frameData = {} -- [player] = {pos=Vector3 screen, on=bool, w,h, dist, root, head, hum, alive}
+-- ═══════════ FRAME DATA CACHE ═══════════
+local frameData = {}
 
 local function computeFrameData()
 	frameData = {}
@@ -127,6 +130,7 @@ local function computeFrameData()
 				local pos, on = Camera:WorldToViewportPoint(root.Position)
 				if pos.Z > 0 then
 					local scale = 1 / (pos.Z * tanFov * 2) * 100
+					local hum = getHum(char)
 					frameData[plr] = {
 						on    = on,
 						x     = pos.X,
@@ -137,7 +141,8 @@ local function computeFrameData()
 						char  = char,
 						root  = root,
 						head  = getHead(char),
-						alive = (getHum(char) or {}).Health ~= 0,
+						friendly = isFriendly(plr),
+						alive = hum ~= nil and hum.Health > 0,
 					}
 				end
 			end
@@ -145,7 +150,7 @@ local function computeFrameData()
 	end
 end
 
--- ═══════════ RENDER LOOP (single pass, zero raycasts) ═══════════
+-- ═══════════ RENDER LOOP ═══════════
 RunService.RenderStepped:Connect(function()
 	computeFrameData()
 
@@ -155,39 +160,42 @@ RunService.RenderStepped:Connect(function()
 	for plr, fd in pairs(frameData) do
 		local o = getEsp(plr)
 
-		-- ---------- ESP BOX + NAMES ----------
+		-- ---------- ESP ----------
 		if wantEsp and fd.on then
+			local baseColor = fd.friendly and FRIENDLY or ACCENT
+			local deadCol   = Color3.fromRGB(90, 90, 100)
+
 			o.Box.Size     = Vector2.new(fd.w, fd.h)
 			o.Box.Position = Vector2.new(fd.x - fd.w / 2, fd.y - fd.h / 2)
-			o.Box.Color    = fd.alive and (o.Blocked and OCCLUDED or ACCENT) or Color3.fromRGB(90, 90, 100)
+			o.Box.Color    = (fd.alive and (o.Blocked and OCCLUDED or baseColor)) or deadCol
 			o.Box.Transparency = 1
 			o.Box.Visible  = true
 
-			o.Name.Text = plr.DisplayName
+			o.Name.Text = plr.DisplayName .. (fd.friendly and " ●" or "")
 			o.Name.Position = Vector2.new(fd.x, fd.y - fd.h / 2 - 20)
 			o.Name.Visible = fd.alive
 
 			o.Dist.Text = fd.dist .. "m"
 			o.Dist.Position = Vector2.new(fd.x, fd.y - fd.h / 2 - 36)
 			o.Dist.Visible = fd.alive
+
+			if State.Tracers then
+				o.Tracer.From = Vector2.new(vpX / 2, vpY)
+				o.Tracer.To   = Vector2.new(fd.x, fd.y + fd.h / 2)
+				o.Tracer.Color = baseColor
+				o.Tracer.Transparency = 1
+				o.Tracer.Visible = fd.alive
+			else
+				o.Tracer.Visible = false
+			end
 		else
 			o.Box.Visible = false
 			o.Name.Visible = false
 			o.Dist.Visible = false
-		end
-
-		-- ---------- TRACERS ----------
-		if wantEsp and State.Tracers and fd.on then
-			o.Tracer.From = Vector2.new(vpX / 2, vpY)
-			o.Tracer.To   = Vector2.new(fd.x, fd.y + fd.h / 2)
-			o.Tracer.Transparency = 1
-			o.Tracer.Visible = fd.alive
-		else
 			o.Tracer.Visible = false
 		end
 	end
 
-	-- hide leftovers of players who left/lost character
 	for plr, o in pairs(espDraw) do
 		if not frameData[plr] then
 			o.Box.Visible = false
@@ -197,13 +205,13 @@ RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- ---------- AIMBOT (wall check BUILT-IN, single candidate raycast) ----------
+	-- ---------- AIMBOT (wall check + team check built-in) ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
 		local mousePos = UIS:GetMouseLocation()
 		local best, bestDist = nil, State.AimFOV
 
 		for plr, fd in pairs(frameData) do
-			if fd.alive and fd.head then
+			if fd.alive and fd.head and not fd.friendly then
 				local hp = Camera:WorldToViewportPoint(fd.head.Position)
 				if hp.Z > 0 then
 					local d = (Vector2.new(hp.X, hp.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
@@ -214,18 +222,22 @@ RunService.RenderStepped:Connect(function()
 			end
 		end
 
-		-- ONE raycast per frame max — verify the chosen target is visible
 		if best and not isVisible(best.Position, best.Parent) then
-			-- find fallback: closest visible head (still ≤1 raycast per candidate skipped is avoided;
-			-- simply aims at nothing this frame if the best is blocked — smooth and cheap)
-			best = nil
+			best = nil -- target behind a wall: don't yank the camera
 		end
 
 		if best then
-			local alpha = math.clamp(1 - State.AimSmooth, 0.05, 1)
+			local alpha = math.clamp(1 - (State.AimSmooth / 100), 0.05, 1)
 			local goal = CFrame.lookAt(Camera.CFrame.Position, best.Position)
 			Camera.CFrame = Camera.CFrame:Lerp(goal, alpha)
 		end
+	end
+
+	-- ---------- FOV CIRCLE ----------
+	-- drawn via tiny ScreenGui ring (works everywhere, no Drawing.Circle quirks)
+	if _G.__NovaFovRing then
+		_G.__NovaFovRing.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+		_G.__NovaFovRing.Visible = State.Aimbot
 	end
 
 	-- ---------- FLY ----------
@@ -250,8 +262,40 @@ RunService.RenderStepped:Connect(function()
 	end
 end)
 
--- ═══════════ SLOW SIDE LOOPS (wall fade — the lag killer) ═══════════
+-- ═══════════ FOV RING (ScreenGui-based, executor-proof) ═══════════
 task.spawn(function()
+	local ringGui = Instance.new("ScreenGui")
+	ringGui.Name = "Nova_FOV"
+	ringGui.ResetOnSpawn = false
+	ringGui.IgnoreGuiInset = true
+	pcall(function() ringGui.Parent = CoreGui end)
+	if not ringGui.Parent then ringGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+	local ring = Instance.new("Frame")
+	ring.AnchorPoint = Vector2.new(0.5, 0.5)
+	ring.Size = UDim2.fromOffset(240, 240)
+	ring.BackgroundTransparency = 1
+	ring.Visible = false
+	ring.Parent = ringGui
+	Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+	local rs = Instance.new("UIStroke")
+	rs.Color = ACCENT
+	rs.Thickness = 1.5
+	rs.Transparency = 0.4
+	rs.Parent = ring
+	_G.__NovaFovRing = ring
+
+	-- keep radius synced to the slider
+	task.spawn(function()
+		while ringGui.Parent do
+			ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
+			task.wait(0.2)
+		end
+	end)
+end)
+
+-- ═══════════ SLOW LOOPS ═══════════
+task.spawn(function() -- wall fade, throttled
 	while true do
 		task.wait(0.4)
 		if State.ESP and State.WallFade and hasDrawing then
@@ -268,8 +312,7 @@ task.spawn(function()
 	end
 end)
 
--- ═══════════ NOCLIP ═══════════
-RunService.Stepped:Connect(function()
+RunService.Stepped:Connect(function() -- noclip
 	if State.Noclip then
 		local char = LocalPlayer.Character
 		if char then
@@ -282,8 +325,7 @@ RunService.Stepped:Connect(function()
 	end
 end)
 
--- ═══════════ SPEED / JUMP ENFORCER ═══════════
-task.spawn(function()
+task.spawn(function() -- walkspeed/jump enforcer
 	while true do
 		task.wait(0.5)
 		local hum = getHum(LocalPlayer.Character)
@@ -297,7 +339,6 @@ task.spawn(function()
 	end
 end)
 
--- ═══════════ INFINITE JUMP ═══════════
 UIS.JumpRequest:Connect(function()
 	if State.InfiniteJump then
 		local hum = getHum(LocalPlayer.Character)
@@ -305,7 +346,6 @@ UIS.JumpRequest:Connect(function()
 	end
 end)
 
--- ═══════════ ANTI-AFK ═══════════
 LocalPlayer.Idled:Connect(function()
 	if State.AntiAFK then
 		VirtualUser:CaptureController()
@@ -313,7 +353,6 @@ LocalPlayer.Idled:Connect(function()
 	end
 end)
 
--- ═══════════ CLICK TELEPORT (Ctrl + T) ═══════════
 UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
 	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
@@ -327,10 +366,13 @@ UIS.InputBegan:Connect(function(input, gpe)
 	end
 end)
 
--- respawn refresh for ray filter
 LocalPlayer.CharacterAdded:Connect(function()
 	task.wait(0.5)
 	refreshRayFilter()
+end)
+
+Players.PlayerRemoving:Connect(function(plr)
+	removeEsp(plr)
 end)
 
 -- ═══════════ UI: WINDOW ═══════════
@@ -345,7 +387,7 @@ gui.Parent = CoreGui
 local main = Instance.new("Frame")
 main.AnchorPoint = Vector2.new(0, 0.5)
 main.Position = UDim2.new(0, 20, 0.5, 0)
-main.Size = UDim2.fromOffset(240, 400)
+main.Size = UDim2.fromOffset(250, 480)
 main.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
 main.BackgroundTransparency = 0.05
 main.Active = true
@@ -380,12 +422,9 @@ local function setMenu(open)
 		TweenService:Create(main, TweenInfo.new(0.25, Enum.EasingStyle.Quint), { BackgroundTransparency = 0.05 }):Play()
 	end
 end
+local function toggleMenu() setMenu(not State.MenuOpen) end
 
-local function toggleMenu()
-	setMenu(not State.MenuOpen)
-end
-
--- ═══════════ UI: FLOATING ORB ═══════════
+-- ═══════════ UI: ORB ═══════════
 local orb = Instance.new("ImageButton")
 orb.AnchorPoint = Vector2.new(0.5, 0.5)
 orb.Position = UDim2.new(0, 34, 0.5, 0)
@@ -399,7 +438,6 @@ local orbStroke = Instance.new("UIStroke")
 orbStroke.Color = ACCENT
 orbStroke.Thickness = 1.5
 orbStroke.Parent = orb
-
 local orbLabel = Instance.new("TextLabel")
 orbLabel.Size = UDim2.fromScale(1, 1)
 orbLabel.BackgroundTransparency = 1
@@ -465,7 +503,6 @@ do
 	end)
 end
 
--- ═══════════ MENU KEYBINDS ═══════════
 UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
 	local k = input.KeyCode
@@ -474,7 +511,7 @@ UIS.InputBegan:Connect(function(input, gpe)
 	end
 end)
 
--- ═══════════ UI: TOGGLES ═══════════
+-- ═══════════ UI: ROWS ═══════════
 local scroll = Instance.new("ScrollingFrame")
 scroll.Position = UDim2.fromOffset(10, 42)
 scroll.Size = UDim2.new(1, -20, 1, -54)
@@ -533,11 +570,99 @@ local function addToggle(label, key, callback)
 	end)
 end
 
+-- Draggable slider row: label + live value + click/drag track
+local function addSlider(label, key, minV, maxV, callback)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -6, 0, 40)
+	row.BackgroundColor3 = Color3.fromRGB(26, 26, 38)
+	row.BorderSizePixel = 0
+	row.Parent = scroll
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+	local txt = Instance.new("TextLabel")
+	txt.Size = UDim2.new(1, -24, 0, 18)
+	txt.Position = UDim2.fromOffset(12, 3)
+	txt.BackgroundTransparency = 1
+	txt.Text = label
+	txt.Font = Enum.Font.GothamMedium
+	txt.TextSize = 11
+	txt.TextColor3 = Color3.fromRGB(220, 220, 235)
+	txt.TextXAlignment = Enum.TextXAlignment.Left
+	txt.Parent = row
+
+	local val = Instance.new("TextLabel")
+	val.Size = UDim2.new(0, 60, 0, 18)
+	val.Position = UDim2.new(1, -70, 0, 3)
+	val.BackgroundTransparency = 1
+	val.Text = tostring(State[key])
+	val.Font = Enum.Font.GothamBold
+	val.TextSize = 11
+	val.TextColor3 = ACCENT
+	val.TextXAlignment = Enum.TextXAlignment.Right
+	val.Parent = row
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, -24, 0, 4)
+	track.Position = UDim2.fromOffset(12, 27)
+	track.BackgroundColor3 = Color3.fromRGB(52, 52, 68)
+	track.BorderSizePixel = 0
+	track.Parent = row
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(math.clamp((State[key] - minV) / (maxV - minV), 0, 1), 0, 1, 0)
+	fill.BackgroundColor3 = ACCENT
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.Position = UDim2.new(fill.Size.X.Scale, 0, 0.5, 0)
+	knob.Size = UDim2.fromOffset(10, 10)
+	knob.BackgroundColor3 = Color3.fromRGB(235, 235, 255)
+	knob.BorderSizePixel = 0
+	knob.Parent = track
+	Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+	local function setFromX(px)
+		local rel = math.clamp((px - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+		local v = math.floor(minV + rel * (maxV - minV) + 0.5)
+		if v ~= State[key] then
+			State[key] = v
+			val.Text = tostring(v)
+			fill.Size = UDim2.new(rel, 0, 1, 0)
+			knob.Position = UDim2.new(rel, 0, 0.5, 0)
+			if callback then pcall(callback, v) end
+		end
+	end
+
+	local sliding = false
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = true
+			setFromX(input.Position.X)
+		end
+	end)
+	track.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = false
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setFromX(input.Position.X)
+		end
+	end)
+end
+
+-- ═══════════ TOGGLES ═══════════
 addToggle("ESP (boxes + names)", "ESP")
 addToggle("Tracers",             "Tracers")
+addToggle("Team Check (green allies)", "TeamCheck")
 addToggle("ESP Wall Fade",       "WallFade")
 addToggle("Aimbot + Wall Check (hold RMB)", "Aimbot")
-addToggle("Fly [WASD+Space/Ctrl]", "Fly")
+addToggle("Fly",                 "Fly")
 addToggle("Noclip",              "Noclip")
 addToggle("Walk Speed",          "SpeedBoost")
 addToggle("Jump Boost",          "JumpBoost")
@@ -557,10 +682,11 @@ addToggle("Fullbright",          "Fullbright", function(on)
 	end
 end)
 
--- ═══════════ PLAYER LIFECYCLE ═══════════
-Players.PlayerRemoving:Connect(function(plr)
-	removeEsp(plr)
-end)
+-- ═══════════ SLIDERS ═══════════
+addSlider("Aimbot FOV",        "AimFOV",    30, 400)
+addSlider("Aimbot Smoothing",  "AimSmooth", 5, 95)
+addSlider("Fly Speed",         "FlySpeed",  20, 250)
+addSlider("Walk Speed Value",  "WalkSpeed", 16, 250)
 
 -- ═══════════ BOOT ═══════════
 setMenu(true)
@@ -568,7 +694,7 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Fast Drawing ESP · aimbot wallcheck built-in",
+		Text  = "Sliders + Team Check live",
 		Duration = 6,
 	})
 end)
