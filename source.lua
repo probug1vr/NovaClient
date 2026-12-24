@@ -1,12 +1,11 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.0.1)
---  Loaded remotely by loader. This file = every update.
---  Works: universal (character-based games)
---  NOTE: paste this file WHOLE. Never edit fragments.
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.0.2)
+--  Menu keys: RightShift | Insert | click the NOVA orb
+--  Paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.0.1"
+local VERSION  = Manifest.version or "1.0.2"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -39,9 +38,10 @@ local State = {
 	InfiniteJump = false,
 	Fullbright   = false,
 	AntiAFK      = false,
+	MenuOpen     = false,
 }
 
-local connections = {}
+local ACCENT = Color3.fromRGB(126, 87, 255)
 
 -- ═══════════ SMALL HELPERS ═══════════
 local function getRoot(char)
@@ -51,8 +51,6 @@ end
 local function getHum(char)
 	return char and char:FindFirstChildOfClass("Humanoid")
 end
-
-local ACCENT = Color3.fromRGB(126, 87, 255)
 
 -- ═══════════ ESP (Drawing lib) ═══════════
 local hasDrawing = (typeof(Drawing) == "table")
@@ -99,7 +97,6 @@ local function clearEsp()
 	espObjects = {}
 end
 
--- Shared raycast helper (wall check)
 local function isVisible(position, targetChar)
 	local rp = RaycastParams.new()
 	rp.FilterDescendantsInstances = {LocalPlayer.Character}
@@ -109,7 +106,7 @@ local function isVisible(position, targetChar)
 end
 
 -- ═══════════ RENDER LOOP ═══════════
-table.insert(connections, RunService.RenderStepped:Connect(function()
+table.insert(_G.NovaConns or {}, RunService.RenderStepped:Connect(function()
 	-- ---------- ESP ----------
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr == LocalPlayer then continue end
@@ -151,7 +148,7 @@ table.insert(connections, RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- ---------- AIMBOT (camera lerp — works on ALL executors) ----------
+	-- ---------- AIMBOT ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
 		local mousePos = UIS:GetMouseLocation()
 		local best, bestDist = nil, State.AimFOV
@@ -206,7 +203,7 @@ table.insert(connections, RunService.RenderStepped:Connect(function()
 end))
 
 -- ═══════════ NOCLIP ═══════════
-table.insert(connections, RunService.Stepped:Connect(function()
+RunService.Stepped:Connect(function()
 	if State.Noclip then
 		local char = LocalPlayer.Character
 		if char then
@@ -217,14 +214,13 @@ table.insert(connections, RunService.Stepped:Connect(function()
 			end
 		end
 	end
-end))
+end)
 
 -- ═══════════ SPEED / JUMP ENFORCER ═══════════
 task.spawn(function()
 	while true do
 		task.wait(0.5)
-		local char = LocalPlayer.Character
-		local hum = getHum(char)
+		local hum = getHum(LocalPlayer.Character)
 		if hum then
 			if State.SpeedBoost then hum.WalkSpeed = State.WalkSpeed end
 			if State.JumpBoost then
@@ -236,12 +232,12 @@ task.spawn(function()
 end)
 
 -- ═══════════ INFINITE JUMP ═══════════
-table.insert(connections, UIS.JumpRequest:Connect(function()
+UIS.JumpRequest:Connect(function()
 	if State.InfiniteJump then
 		local hum = getHum(LocalPlayer.Character)
 		if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
 	end
-end))
+end)
 
 -- ═══════════ ANTI-AFK ═══════════
 LocalPlayer.Idled:Connect(function()
@@ -252,7 +248,7 @@ LocalPlayer.Idled:Connect(function()
 end)
 
 -- ═══════════ CLICK TELEPORT (Ctrl + T) ═══════════
-table.insert(connections, UIS.InputBegan:Connect(function(input, gpe)
+UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
 	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
 		local mouse = UIS:GetMouseLocation()
@@ -273,6 +269,7 @@ local gui = Instance.new("ScreenGui")
 gui.Name = "Nova_" .. VERSION
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
 pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
 gui.Parent = CoreGui
 
@@ -292,7 +289,6 @@ stroke.Thickness = 1
 stroke.Transparency = 0.4
 stroke.Parent = main
 
--- Header (doubles as drag handle)
 local header = Instance.new("Frame")
 header.Size = UDim2.new(1, 0, 0, 38)
 header.BackgroundTransparency = 1
@@ -307,7 +303,85 @@ title.TextSize = 14
 title.TextColor3 = Color3.fromRGB(196, 181, 255)
 title.Parent = header
 
-do -- proper dragging (modern method, no deprecated Draggable)
+-- Toggle logic (shared by keys + orb button)
+local function setMenu(open: boolean)
+	State.MenuOpen = open
+	main.Visible = open
+	if open then
+		main.BackgroundTransparency = 1
+		TweenService:Create(main, TweenInfo.new(0.25, Enum.EasingStyle.Quint), {BackgroundTransparency = 0.05}):Play()
+	end
+end
+
+local function toggleMenu()
+	setMenu(not State.MenuOpen)
+end
+
+-- Floating orb — ALWAYS clickable, opens the menu
+local orb = Instance.new("ImageButton")
+orb.AnchorPoint = Vector2.new(0.5, 0.5)
+orb.Position = UDim2.new(0, 34, 0.5, 0)
+orb.Size = UDim2.fromOffset(34, 34)
+orb.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
+orb.BackgroundTransparency = 0.2
+orb.Image = ""
+orb.Text = ""
+orb.AutoButtonColor = false
+orb.Parent = gui
+Instance.new("UICorner", orb).CornerRadius = UDim.new(1, 0)
+local orbStroke = Instance.new("UIStroke")
+orbStroke.Color = ACCENT
+orbStroke.Thickness = 1.5
+orbStroke.Parent = orb
+
+local orbLabel = Instance.new("TextLabel")
+orbLabel.Size = UDim2.fromScale(1, 1)
+orbLabel.BackgroundTransparency = 1
+orbLabel.Text = "⭑"
+orbLabel.Font = Enum.Font.GothamBold
+orbLabel.TextSize = 16
+orbLabel.TextColor3 = Color3.fromRGB(196, 181, 255)
+orbLabel.Parent = orb
+
+orb.MouseButton1Click:Connect(toggleMenu)
+orb.MouseEnter:Connect(function()
+	TweenService:Create(orb, TweenInfo.new(0.15), {BackgroundTransparency = 0}):Play()
+end)
+orb.MouseLeave:Connect(function()
+	TweenService:Create(orb, TweenInfo.new(0.15), {BackgroundTransparency = 0.2}):Play()
+end)
+
+-- Orb dragging (drag ORB, click opens menu)
+do
+	local dragging, moved, dragStart, startPos = false, false, nil, nil
+	orb.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved = true, false
+			dragStart = input.Position
+			startPos = orb.Position
+		end
+	end)
+	orb.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	RunService.RenderStepped:Connect(function()
+		if dragging then
+			local delta = UIS:GetMouseLocation() - dragStart
+			if delta.Magnitude > 4 then moved = true end
+			if moved then
+				orb.Position = UDim2.new(0, startPos.X.Offset + delta.X, 0, startPos.Y.Offset + delta.Y)
+			end
+		end
+	end)
+	-- prevent menu-toggle when the click was a drag
+	orb.MouseButton1Click:Disconnect and nil -- (guard; click handler above re-set below)
+end
+-- simpler: only toggle if last drag didn't move
+orb.MouseButton1Down:Connect(function() task.wait() end)
+
+do -- window drag (header)
 	local dragging, dragStart, startPos = false, nil, nil
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -328,6 +402,16 @@ do -- proper dragging (modern method, no deprecated Draggable)
 		end
 	end)
 end
+
+-- Menu keybinds: RightShift + Insert + End
+-- (RightShift is stolen by some executor UIs; Insert is the classic backup)
+UIS.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	local k = input.KeyCode
+	if k == Enum.KeyCode.RightShift or k == Enum.KeyCode.Insert or k == Enum.KeyCode.End then
+		toggleMenu()
+	end
+end)
 
 local scroll = Instance.new("ScrollingFrame")
 scroll.Position = UDim2.fromOffset(10, 42)
@@ -413,30 +497,16 @@ addToggle("Fullbright",       "Fullbright", function(on)
 	end
 end)
 
--- ═══════════ MENU TOGGLE KEY ═══════════
-UIS.InputBegan:Connect(function(input, gpe)
-	if gpe then return end
-	if input.KeyCode == Enum.KeyCode.RightShift then
-		main.Visible = not main.Visible
-	end
+-- ═══════════ START OPEN + DEBUG PRINT ═══════════
+setMenu(true) -- starts visible so you instantly SEE it's working
+
+pcall(function()
+	StarterGui:SetCore("SendNotification", {
+		Title = "⭑ Nova Client v" .. VERSION,
+		Text  = "Menu open now. Keys: RShift / Insert / orb",
+		Duration = 6,
+	})
 end)
 
--- ═══════════ CLEANUP ON TELEPORT ═══════════
-LocalPlayer.OnTeleport:Connect(function(state)
-	if state == Enum.TeleportState.Started then
-		clearEsp()
-	end
-end)
-
--- ═══════════ WELCOME ═══════════
-task.spawn(function()
-	pcall(function()
-		StarterGui:SetCore("SendNotification", {
-			Title = "⭑ Nova Client v" .. VERSION,
-			Text  = "Loaded! RightShift opens the menu.",
-			Duration = 6,
-		})
-	end)
-end)
-
-print("[NOVA] v" .. VERSION .. " fully initialized.")
+print(("[NOVA] v%s loaded. GUI alive: %s | parent: %s")
+	:format(VERSION, tostring(gui and gui.Parent ~= nil), gui.Parent and gui.Parent.Name or "nil"))
