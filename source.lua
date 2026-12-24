@@ -1,7 +1,7 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.7.0)
---  ESP rebuilt: TRUE-fit bounding boxes (accurate on ANY
---  rig/game incl. Operation1) + edge-clamped rendering
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.7.0 hotfix)
+--  ESP ghost fix: characters that leave/despawn are swept
+--  instantly · humanoid grace-window for streaming rigs
 --  Paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────────────────────╼
 
@@ -65,7 +65,6 @@ end
 local ACCENT   = Color3.fromRGB(126, 87, 255)
 local FRIENDLY = Color3.fromRGB(72, 220, 144)
 local OCCLUDED = Color3.fromRGB(130, 130, 145)
-local DEADC    = Color3.fromRGB(90, 90, 100)
 
 -- ═══════════ HELPERS ═══════════
 local function getRoot(char)
@@ -94,9 +93,7 @@ local function isFriendly(plr)
 	return State.TeamCheck and plr.Team ~= nil and plr.Team == LocalPlayer.Team
 end
 
--- ═══════════ TRUE-FIT BOX COMPUTATION ═══════════
--- Projects the 8 corners of the character's real bounding box to screen.
--- Accurate on any rig, rotation, crouch, seat, or custom character.
+-- ═══════════ TRUE-FIT BOX ═══════════
 local CORNER_OFFSETS = {
 	Vector3.new( 1,  1,  1), Vector3.new( 1,  1, -1),
 	Vector3.new( 1, -1,  1), Vector3.new( 1, -1, -1),
@@ -105,9 +102,6 @@ local CORNER_OFFSETS = {
 }
 
 local function computeBoxScreen(char)
-	-- returns minX, minY, maxX, maxY (screen px), centerX, centerY, success
-	local cx, cy = nil, nil
-
 	local cf, size
 	local ok = pcall(function()
 		cf, size = char:GetBoundingBox()
@@ -138,9 +132,8 @@ local function computeBoxScreen(char)
 	end
 
 	if not anyVisible or count == 0 then return nil end
-	cx, cy = sumX / count, sumY / count
+	local cx, cy = sumX / count, sumY / count
 
-	-- clamp to viewport so edge-straddlers stay visible
 	local vp = Camera.ViewportSize
 	minX = math.clamp(minX, 0, vp.X)
 	maxX = math.clamp(maxX, 0, vp.X)
@@ -153,7 +146,7 @@ local function computeBoxScreen(char)
 	return minX, minY, maxX, maxY, cx, cy
 end
 
--- ═══════════ ESP DRAWING OBJECTS ═══════════
+-- ═══════════ ESP DRAWINGS ═══════════
 local hasDrawing = (typeof(Drawing) == "table")
 local espDraw = {}
 
@@ -195,28 +188,29 @@ local function getEsp(plr)
 	local o = espDraw[plr]
 	if o then return o end
 	o = {
-		Box     = newDrawing("Square", { Thickness = 2, Filled = false, Color = ACCENT, Transparency = 1 }),
-		Name    = newDrawing("Text",   { Size = IS_TOUCH and 17 or 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
-		Dist    = newDrawing("Text",   { Size = IS_TOUCH and 14 or 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
-		Tracer  = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
-		Blocked = false,
-		Alive   = false,
-		Bound   = nil,
+		Box      = newDrawing("Square", { Thickness = 2, Filled = false, Color = ACCENT, Transparency = 1 }),
+		Name     = newDrawing("Text",   { Size = IS_TOUCH and 17 or 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
+		Dist     = newDrawing("Text",   { Size = IS_TOUCH and 14 or 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
+		Tracer   = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
+		Blocked  = false,
+		Alive    = false,
+		Bound    = nil,
+		BoundAt  = 0,
 	}
 	espDraw[plr] = o
 	return o
 end
 
--- ═══════════ LIFECYCLE HOOKS ═══════════
+-- ═══════════ LIFECYCLE ═══════════
 local function bindCharacter(plr, char)
 	local o = getEsp(plr)
 	o.Bound = char
+	o.BoundAt = os.clock()
 	o.Blocked = false
 
 	local hum = char:WaitForChild("Humanoid", 8)
-	o.Alive = not hum or hum.Health > 0
-
 	if hum then
+		o.Alive = hum.Health > 0
 		hum.Died:Connect(function()
 			o.Alive = false
 			hideRow(o)
@@ -226,6 +220,9 @@ local function bindCharacter(plr, char)
 				o.Name.Text = ("%s · %d%%"):format(plr.DisplayName, math.floor(hp / math.max(hum.MaxHealth, 1) * 100 + 0.5))
 			end
 		end)
+	else
+		-- no humanoid arrived in 8s: assume it's a rig; mark dead so it can't ghost
+		o.Alive = false
 	end
 end
 
@@ -265,10 +262,10 @@ task.spawn(function()
 		if State.ESP and State.WallFade and hasDrawing then
 			refreshRayFilter()
 			for plr, o in pairs(espDraw) do
-				if o.Alive then
-					local root = getRoot(plr.Character)
+				if o.Alive and o.Bound and o.Bound:IsDescendantOf(workspace) then
+					local root = getRoot(o.Bound)
 					if root then
-						o.Blocked = not isVisible(root.Position, plr.Character)
+						o.Blocked = not isVisible(root.Position, o.Bound)
 					end
 				else
 					o.Blocked = false
@@ -286,22 +283,35 @@ RunService.RenderStepped:Connect(function(deltaTime)
 	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
 	local wantEsp = State.ESP and hasDrawing
 
-	-- ---------- ESP ----------
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer then
 			local char = plr.Character
 			local o = getEsp(plr)
 
-			if wantEsp and char then
+			-- ===== GHOST SWEEP (the leave/despawn fix) =====
+			-- bound character no longer in the world → dead & hidden instantly,
+			-- even if the game parks leftover character models around
+			if o.Bound and not o.Bound:IsDescendantOf(workspace) then
+				o.Alive = false
+				hideRow(o)
+			end
+
+			if wantEsp and char and o.Alive and o.Bound == char then
 				local root = getRoot(char)
 				if root and o.Bound ~= char then
 					bindCharacter(plr, char)
 				end
 
 				local hum = getHum(char)
-				local aliveByHp = (hum == nil) or (hum.Health > 0)
+				-- humanoid required for life; 3s grace while it streams in
+				local aliveByHp
+				if hum then
+					aliveByHp = hum.Health > 0
+				else
+					aliveByHp = (os.clock() - o.BoundAt) < 3
+				end
 
-				if o.Alive and aliveByHp then
+				if aliveByHp and root then
 					local minX, minY, maxX, maxY, cx, cy = computeBoxScreen(char)
 
 					if minX then
@@ -345,6 +355,7 @@ RunService.RenderStepped:Connect(function(deltaTime)
 		end
 	end
 
+	-- players who left: hard purge their drawings
 	for plr in pairs(espDraw) do
 		if not plr.Parent then removeEsp(plr) end
 	end
@@ -895,7 +906,7 @@ addSlider("Aimbot Smoothing", "AimSmooth", 5, 95)
 addSlider("Fly Speed",        "FlySpeed",  20, 250)
 addSlider("Walk Speed Value", "WalkSpeed", 16, 250)
 
--- ═══════════ FLY BTN SYNC + FOV RING ═══════════
+-- ═══════════ FLY SYNC + FOV RING ═══════════
 task.spawn(function()
 	while true do
 		task.wait(0.3)
@@ -942,7 +953,7 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "True-fit ESP: boxes hug real characters now",
+		Text  = "Ghost-ESP hotfix live",
 		Duration = 6,
 	})
 end)
