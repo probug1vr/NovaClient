@@ -1,12 +1,12 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.7.0 hotfix)
---  ESP ghost fix: characters that leave/despawn are swept
---  instantly · humanoid grace-window for streaming rigs
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.8.0)
+--  Aimbot v2: velocity-stepped rotation, dead-zone,
+--  AUTO-ADJUST while moving, target prediction
 --  Paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.7.0"
+local VERSION  = Manifest.version or "1.8.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -26,9 +26,11 @@ local State = {
 	ESP          = false,
 	Tracers      = false,
 	Aimbot       = false,
+	AutoAdjust   = true,   -- NEW: auto-dampens aim while moving/turning
 	TeamCheck    = false,
-	AimSmooth    = 35,
+	AimSmooth    = 35,     -- slider 5..95 (higher = slower)
 	AimFOV       = 120,
+	Prediction   = true,   -- NEW: lead moving targets
 	WallFade     = true,
 	Fly          = false,
 	FlySpeed     = 60,
@@ -120,7 +122,7 @@ local function computeBoxScreen(char)
 
 	for _, off in ipairs(CORNER_OFFSETS) do
 		local worldCorner = cf * (size * off)
-		local sp, vis = Camera:WorldToViewportPoint(worldCorner)
+		local sp = Camera:WorldToViewportPoint(worldCorner)
 		if sp.Z > 0 then
 			anyVisible = true
 			sumX += sp.X; sumY += sp.Y; count += 1
@@ -221,7 +223,6 @@ local function bindCharacter(plr, char)
 			end
 		end)
 	else
-		-- no humanoid arrived in 8s: assume it's a rig; mark dead so it can't ghost
 		o.Alive = false
 	end
 end
@@ -277,6 +278,109 @@ task.spawn(function()
 	end
 end)
 
+-- ═══════════ AIMBOT ENGINE v2 ═══════════
+local DEAD_ZONE_DEG = 0.4        -- below this error, don't touch the camera
+local prevLookVec = Camera.CFrame.LookVector
+local prevCamAngle = 0
+
+-- signed angle between two vectors around Y
+local function angleBetweenY(a, b)
+	local dot = math.clamp(a:Dot(b), -1, 1)
+	local cross = a.X * b.Z - a.Z * b.X
+	return math.deg(math.atan2(cross, dot))
+end
+
+local function aimbotStep(dt, camPos)
+	-- ---- measure how fast the camera is being spun (user movement included)
+	local curLook = Camera.CFrame.LookVector
+	local instantSpin = math.abs(angleBetweenY(prevLookVec, curLook)) / math.max(dt, 0.001)
+	prevLookVec = curLook
+	-- smooth the measurement so one frame spike doesn't tank responsiveness
+	prevCamAngle += (instantSpin - prevCamAngle) * math.min(dt * 6, 1)
+
+	-- ---- measure own movement speed
+	local char = LocalPlayer.Character
+	local hum = getHum(char)
+	local moveSpeed = 0
+	if hum and char then
+		local root = getRoot(char)
+		if root then
+			moveSpeed = root.AssemblyLinearVelocity.Magnitude
+		end
+	end
+
+	-- ---- AUTO-ADJUST: responsiveness scale
+	-- base: slider 5..95  ->  baseRate 24..4 degrees/sec
+	local baseRate = 4 + (95 - State.AimSmooth) * (20 / 90)
+	local autoScale = 1
+	if State.AutoAdjust then
+		-- damp when moving fast or camera spinning hard
+		local movePenalty = math.clamp(moveSpeed / 60, 0, 0.55)   -- up to -55%
+		local spinPenalty = math.clamp(prevCamAngle / 240, 0, 0.4) -- up to -40%
+		autoScale = 1 - movePenalty - spinPenalty
+	end
+	local rate = baseRate * autoScale
+	if rate < 1.2 then rate = 1.2 end -- floor so aim still converges eventually
+
+	-- ---- acquire target
+	local mousePos = UIS:GetMouseLocation()
+	local best, bestDist = nil, State.AimFOV
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			local pchar = plr.Character
+			local head = getHead(pchar)
+			local phum = getHum(pchar)
+			if head and phum and phum.Health > 0 and not isFriendly(plr) then
+				local pos = Camera:WorldToViewportPoint(head.Position)
+				if pos.Z > 0 then
+					local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
+					if dist < bestDist then
+						best, bestDist = head, dist
+					end
+				end
+			end
+		end
+	end
+
+	if best and not isVisible(best.Position, best.Parent) then
+		best = nil
+	end
+	if not best then return end
+
+	-- ---- predicted aim point
+	local aimPos = best.Position
+	if State.Prediction then
+		local pchar = best.Parent
+		local proot = getRoot(pchar)
+		if proot then
+			local vel = proot.AssemblyLinearVelocity
+			local lead = (aimPos - camPos).Magnitude / 350 -- ~0.05-0.15s typical
+			local leadVec = Vector3.new(vel.X, 0, vel.Z) * lead * 0.5
+			aimPos = aimPos + leadVec
+		end
+	end
+
+	-- ---- compute needed rotation (yaw + pitch separately, clamped)
+	local toTarget = (aimPos - camPos)
+	local goalCF = CFrame.lookAt(camPos, aimPos)
+
+	local curCF = Camera.CFrame
+	local yawErr = angleBetweenY(curCF.LookVector, goalCF.LookVector)
+	local pitchErr = math.deg(math.asin(math.clamp(goalCF.LookVector.Y - curCF.LookVector.Y, -1, 1)))
+
+	local totalErr = math.sqrt(yawErr * yawErr + pitchErr * pitchErr)
+	if totalErr < DEAD_ZONE_DEG then return end -- settled: hands off the camera
+
+	-- ---- step at most `rate` degrees this frame (no overshoot ever)
+	local maxStep = rate * dt
+	local frac = math.min(maxStep / totalErr, 1)
+
+	local newYaw = angleBetweenY(Vector3.zAxis, Vector3.zAxis) -- placeholder not needed
+	local stepCF = curCF:Lerp(goalCF, frac)
+	Camera.CFrame = CFrame.new(camPos) * stepCF.Rotation
+end
+
 -- ═══════════ RENDER LOOP ═══════════
 RunService.RenderStepped:Connect(function(deltaTime)
 	local camPos = Camera.CFrame.Position
@@ -288,9 +392,6 @@ RunService.RenderStepped:Connect(function(deltaTime)
 			local char = plr.Character
 			local o = getEsp(plr)
 
-			-- ===== GHOST SWEEP (the leave/despawn fix) =====
-			-- bound character no longer in the world → dead & hidden instantly,
-			-- even if the game parks leftover character models around
 			if o.Bound and not o.Bound:IsDescendantOf(workspace) then
 				o.Alive = false
 				hideRow(o)
@@ -303,7 +404,6 @@ RunService.RenderStepped:Connect(function(deltaTime)
 				end
 
 				local hum = getHum(char)
-				-- humanoid required for life; 3s grace while it streams in
 				local aliveByHp
 				if hum then
 					aliveByHp = hum.Health > 0
@@ -355,42 +455,13 @@ RunService.RenderStepped:Connect(function(deltaTime)
 		end
 	end
 
-	-- players who left: hard purge their drawings
 	for plr in pairs(espDraw) do
 		if not plr.Parent then removeEsp(plr) end
 	end
 
 	-- ---------- AIMBOT ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
-		local mousePos = UIS:GetMouseLocation()
-		local best, bestDist = nil, State.AimFOV
-
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr ~= LocalPlayer then
-				local char = plr.Character
-				local head = getHead(char)
-				local hum  = getHum(char)
-				if head and hum and hum.Health > 0 and not isFriendly(plr) then
-					local pos, onScreen = Camera:WorldToViewportPoint(head.Position)
-					if onScreen then
-						local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
-						if dist < bestDist then
-							best, bestDist = head, dist
-						end
-					end
-				end
-			end
-		end
-
-		if best and not isVisible(best.Position, best.Parent) then
-			best = nil
-		end
-
-		if best then
-			local alpha = math.clamp(1 - (State.AimSmooth / 100), 0.05, 1)
-			local goal = CFrame.lookAt(camPos, best.Position)
-			Camera.CFrame = Camera.CFrame:Lerp(goal, alpha)
-		end
+		aimbotStep(deltaTime, camPos)
 	end
 
 	-- ---------- FOV RING ----------
@@ -565,7 +636,7 @@ gui.Parent = CoreGui
 local main = Instance.new("Frame")
 main.AnchorPoint = Vector2.new(0, 0.5)
 main.Position = UDim2.new(0, 20, 0.5, 0)
-main.Size = UDim2.fromOffset(250 * SCALE, 480 * SCALE)
+main.Size = UDim2.fromOffset(250 * SCALE, 520 * SCALE)
 main.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
 main.BackgroundTransparency = 0.05
 main.Active = true
@@ -848,6 +919,8 @@ addToggle("ESP Wall Fade", "WallFade", function(on)
 	end
 end)
 addToggle("Aimbot (hold RMB / tap fire)", "Aimbot")
+addToggle("Aimbot Auto-Adjust (moving)", "AutoAdjust")
+addToggle("Aimbot Prediction (lead movers)", "Prediction")
 addToggle("Fly", "Fly", function(on)
 	if not on and _G.__NovaFlyHolder then
 		_G.__NovaFlyHolder.Visible = false
@@ -953,7 +1026,7 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Ghost-ESP hotfix live",
+		Text  = "Aimbot v2: auto-adjust + no glide jitter",
 		Duration = 6,
 	})
 end)
