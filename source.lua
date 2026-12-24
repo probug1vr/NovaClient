@@ -2,6 +2,7 @@
 --  ⭑ N O V A   C L I E N T  —  source.lua  (v1.0.1)
 --  Loaded remotely by loader. This file = every update.
 --  Works: universal (character-based games)
+--  NOTE: paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
@@ -174,7 +175,7 @@ table.insert(connections, RunService.RenderStepped:Connect(function()
 		end
 
 		if best then
-			local alpha = 1 - State.AimSmooth -- smooth factor
+			local alpha = 1 - State.AimSmooth
 			local goal = CFrame.lookAt(Camera.CFrame.Position, best.Position)
 			Camera.CFrame = Camera.CFrame:Lerp(goal, math.clamp(alpha, 0.05, 1))
 		end
@@ -306,7 +307,7 @@ title.TextSize = 14
 title.TextColor3 = Color3.fromRGB(196, 181, 255)
 title.Parent = header
 
-do -- proper dragging (Fluent-era method; Draggable property is deprecated)
+do -- proper dragging (modern method, no deprecated Draggable)
 	local dragging, dragStart, startPos = false, nil, nil
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -421,7 +422,7 @@ UIS.InputBegan:Connect(function(input, gpe)
 end)
 
 -- ═══════════ CLEANUP ON TELEPORT ═══════════
-game:GetService("Players").LocalPlayer.OnTeleport:Connect(function(state)
+LocalPlayer.OnTeleport:Connect(function(state)
 	if state == Enum.TeleportState.Started then
 		clearEsp()
 	end
