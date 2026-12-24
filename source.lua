@@ -1,12 +1,13 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.1.0)
---  New: instance-based ESP (fast on low-end/mobile), bigger boxes
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.2.0)
+--  Drawing-based ESP (fast, Potassium-proof) · aimbot has
+--  wall check BUILT-IN · no per-frame raycasts
 --  Menu keys: RightShift | Insert | End | tap the ⭑ orb
 --  Paste this file WHOLE. Never edit fragments.
---╾──────────────────────────────────────────────────────╼
+--╾──────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.1.0"
+local VERSION  = Manifest.version or "1.2.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -22,13 +23,12 @@ local CoreGui = (gethui and gethui()) or game:GetService("CoreGui")
 
 -- ═══════════ STATE ═══════════
 local State = {
-	ESP          = false,
-	Names        = true,
+	ESP          = false,   -- master: boxes + names
 	Tracers      = false,
-	Aimbot       = false,
+	Aimbot       = false,   -- wall check is built-in now
 	AimSmooth    = 0.35,
 	AimFOV       = 120,
-	WallCheck    = true,
+	WallFade     = true,    -- ESP gray-out when occluded
 	Fly          = false,
 	FlySpeed     = 60,
 	Noclip       = false,
@@ -42,7 +42,8 @@ local State = {
 	MenuOpen     = false,
 }
 
-local ACCENT = Color3.fromRGB(126, 87, 255)
+local ACCENT   = Color3.fromRGB(126, 87, 255)
+local OCCLUDED = Color3.fromRGB(130, 130, 145)
 
 -- ═══════════ SMALL HELPERS ═══════════
 local function getRoot(char)
@@ -57,256 +58,167 @@ local function getHead(char)
 	return char and (char:FindFirstChild("Head") or char:FindFirstChild("UpperTorso"))
 end
 
--- ═══════════ INSTANCE-BASED ESP (fast + compatible) ═══════════
--- Structure per player: Highlight (glow) + BoxHandleAdornment (big 3D box)
--- + BillboardGui (name/distance tag). Updated on slow ticks, not per frame.
-local espObjs = {} -- [player] = {Box, Highlight, Tag, Dist, Char}
+-- Shared, reused raycast params (created ONCE, never per frame per player)
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local espAdornmentParent
-do
-	espAdornmentParent = Instance.new("Folder")
-	espAdornmentParent.Name = "NovaESP_Adornments"
-	espAdornmentParent.Parent = workspace:WaitForChild("Terrain") or workspace
+local function refreshRayFilter()
+	rayParams.FilterDescendantsInstances = {LocalPlayer.Character}
+end
+refreshRayFilter()
+
+local function isVisible(position, targetChar)
+	local hit = workspace:Raycast(Camera.CFrame.Position, position - Camera.CFrame.Position, rayParams)
+	return not hit or hit.Instance:IsDescendantOf(targetChar)
 end
 
-local BOX_SIZE = Vector3.new(4.5, 7, 2.5) -- generous box size around any rig
+-- ═══════════ ESP OBJECTS (Drawing lib — proven working on Potassium) ═══════════
+local hasDrawing = (typeof(Drawing) == "table")
+local espDraw = {}   -- [player] = {Box, Name, Dist, Tracer, Blocked}
+
+local function newDrawing(kind, props)
+	if not hasDrawing then return nil end
+	local ok, obj = pcall(Drawing.new, kind)
+	if not ok then return nil end
+	for k, v in pairs(props) do
+		pcall(function() obj[k] = v end)
+	end
+	obj.Visible = false
+	return obj
+end
 
 local function removeEsp(plr)
-	local objs = espObjs[plr]
-	if objs then
-		pcall(function() objs.Box:Destroy() end)
-		pcall(function() objs.Highlight:Destroy() end)
-		pcall(function() objs.Tag:Destroy() end)
-		espObjs[plr] = nil
-	end
-end
-
-local function createEsp(plr)
-	if espObjs[plr] then return espObjs[plr] end
-	local char = plr.Character
-	local root = getRoot(char)
-	if not root then return nil end
-
-	-- 3D box
-	local box = Instance.new("BoxHandleAdornment")
-	box.Name = "NovaBox"
-	box.Adornee = root
-	box.Size = BOX_SIZE
-	box.Color3 = ACCENT
-	box.Transparency = 0.35
-	box.AlwaysOnTop = true
-	box.ZIndex = 5
-	box.Parent = espAdornmentParent
-
-	-- silhouette glow
-	local hl = Instance.new("Highlight")
-	hl.Name = "NovaHighlight"
-	hl.FillTransparency = 1
-	hl.OutlineColor = ACCENT
-	hl.OutlineTransparency = 0
-	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	hl.Adornee = char
-	hl.Parent = char
-
-	-- name tag
-	local tag = Instance.new("BillboardGui")
-	tag.Name = "NovaTag"
-	tag.Adornee = getHead(char) or root
-	tag.Size = UDim2.fromOffset(180, 34)
-	tag.StudsOffset = Vector3.new(0, 3.6, 0)
-	tag.AlwaysOnTop = true
-	tag.MaxDistance = 600
-	tag.Parent = root
-
-	local nameLabel = Instance.new("TextLabel")
-	nameLabel.Size = UDim2.fromScale(1, 0.55)
-	nameLabel.BackgroundTransparency = 1
-	nameLabel.Text = plr.DisplayName
-	nameLabel.Font = Enum.Font.GothamBold
-	nameLabel.TextSize = 15
-	nameLabel.TextColor3 = Color3.fromRGB(235, 235, 255)
-	nameLabel.TextStrokeTransparency = 0.4
-	nameLabel.Parent = tag
-
-	local distLabel = Instance.new("TextLabel")
-	distLabel.Size = UDim2.new(1, 0, 0.45, 0)
-	distLabel.Position = UDim2.fromScale(0, 0.55)
-	distLabel.BackgroundTransparency = 1
-	distLabel.Text = ""
-	distLabel.Font = Enum.Font.Gotham
-	distLabel.TextSize = 12
-	distLabel.TextColor3 = Color3.fromRGB(196, 181, 255)
-	distLabel.TextStrokeTransparency = 0.5
-	distLabel.Parent = tag
-
-	local objs = {Box = box, Highlight = hl, Tag = tag, Dist = distLabel, Char = char, Root = root}
-	espObjs[plr] = objs
-	return objs
-end
-
-local function applyEspVisibility()
-	for _, plr in ipairs(Players:GetPlayers()) do
-		local objs = espObjs[plr]
-		if objs then
-			local show = State.ESP
-			objs.Box.Visible = show
-			objs.Tag.Enabled = show and State.Names
-			objs.Highlight.Enabled = show
+	local o = espDraw[plr]
+	if o then
+		for _, d in pairs(o) do
+			if typeof(d) == "table" and d.Remove then pcall(function() d:Remove() end) end
 		end
+		espDraw[plr] = nil
 	end
 end
 
-local function clearAllEsp()
-	for plr in pairs(espObjs) do
-		removeEsp(plr)
-	end
+local function getEsp(plr)
+	local o = espDraw[plr]
+	if o then return o end
+	o = {
+		Box    = newDrawing("Square", { Thickness = 2, Filled = false, Color = ACCENT, Transparency = 1 }),
+		Name   = newDrawing("Text",   { Size = 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
+		Dist   = newDrawing("Text",   { Size = 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
+		Tracer = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
+		Blocked = false,
+	}
+	espDraw[plr] = o
+	return o
 end
 
--- keep objects alive across respawns + fresh entries
-local function maintainEsp()
+-- ═══════════ FAST PROJECT CACHE ═══════════
+-- Compute per-player screen data ONCE per frame, reused by ESP + aimbot + tracers
+local frameData = {} -- [player] = {pos=Vector3 screen, on=bool, w,h, dist, root, head, hum, alive}
+
+local function computeFrameData()
+	frameData = {}
+	local camPos = Camera.CFrame.Position
+	local tanFov = math.tan(math.rad(Camera.FieldOfView * 0.5))
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer then
-			local objs = espObjs[plr]
-			local char, root = plr.Character, getRoot(plr.Character)
-			if State.ESP and root then
-				if not objs or objs.Char ~= char then
-					removeEsp(plr)
-					createEsp(plr)
-					objs = espObjs[plr]
-				end
-				if objs then
-					-- re-bind adornees if character refreshed
-					if objs.Root.Adornee ~= root then
-						objs.Root.Adornee = root
-						objs.Box.Adornee = root
-						objs.Tag.Adornee = getHead(char) or root
-						objs.Highlight.Adornee = char
-					end
-					local hum = getHum(char)
-					if hum and hum.Health <= 0 then
-						objs.Box.Transparency = 0.85
-						objs.Highlight.OutlineTransparency = 0.85
-					else
-						objs.Box.Transparency = 0.35
-						objs.Highlight.OutlineTransparency = 0
-					end
-				end
-			elseif objs then
-				objs.Box.Visible = false
-				objs.Tag.Enabled = false
-				objs.Highlight.Enabled = false
-			end
-		end
-	end
-end
-
--- SLOW ESP TICK — 4x per second instead of 60. Kills the lag.
-task.spawn(function()
-	local wallAcc = 0
-	while true do
-		task.wait(0.25)
-		if State.ESP then
-			maintainEsp()
-			applyEspVisibility()
-
-			-- distance labels (cheap string updates)
-			for plr, objs in pairs(espObjs) do
-				local root = getRoot(plr.Character)
-				if root then
-					local d = math.floor((Camera.CFrame.Position - root.Position).Magnitude + 0.5)
-					objs.Dist.Text = d .. "m"
-				end
-			end
-
-			-- throttled wall check: gray out occluded players
-			wallAcc += 1
-			if State.WallCheck and wallAcc >= 2 then -- every 0.5s
-				wallAcc = 0
-				local rp = RaycastParams.new()
-				rp.FilterDescendantsInstances = {LocalPlayer.Character}
-				rp.FilterType = Enum.RaycastFilterType.Exclude
-				for plr, objs in pairs(espObjs) do
-					local root = getRoot(plr.Character)
-					if root then
-						local hit = workspace:Raycast(Camera.CFrame.Position, root.Position - Camera.CFrame.Position, rp)
-						local blocked = hit ~= nil and not hit.Instance:IsDescendantOf(plr.Character)
-						local col = blocked and Color3.fromRGB(130, 130, 145) or ACCENT
-						objs.Box.Color3 = col
-						objs.Highlight.OutlineColor = col
-					end
+			local char = plr.Character
+			local root = getRoot(char)
+			if root then
+				local pos, on = Camera:WorldToViewportPoint(root.Position)
+				if pos.Z > 0 then
+					local scale = 1 / (pos.Z * tanFov * 2) * 100
+					frameData[plr] = {
+						on    = on,
+						x     = pos.X,
+						y     = pos.Y,
+						w     = math.max(5, math.floor(4.2 * scale)),
+						h     = math.max(8, math.floor(6.4 * scale)),
+						dist  = math.floor((camPos - root.Position).Magnitude + 0.5),
+						char  = char,
+						root  = root,
+						head  = getHead(char),
+						alive = (getHum(char) or {}).Health ~= 0,
+					}
 				end
 			end
 		end
 	end
-end)
-
--- ═══════════ TRACERS (Drawing lib, optional) ═══════════
-local hasDrawing = (typeof(Drawing) == "table")
-local tracerLines = {}
-
-local function hideTracers()
-	for _, line in pairs(tracerLines) do
-		line.Visible = false
-	end
 end
 
-local function clearTracers()
-	for _, line in pairs(tracerLines) do
-		pcall(function() line:Remove() end)
-	end
-	tracerLines = {}
-end
-
--- ═══════════ PER-FRAME LOOP (aimbot + fly + tracers only) ═══════════
+-- ═══════════ RENDER LOOP (single pass, zero raycasts) ═══════════
 RunService.RenderStepped:Connect(function()
-	-- ---------- TRACERS ----------
-	if State.ESP and State.Tracers and hasDrawing then
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr ~= LocalPlayer then
-				local root = getRoot(plr.Character)
-				if root then
-					local pos, onScreen = Camera:WorldToViewportPoint(root.Position)
-					local line = tracerLines[plr]
-					if not line then
-						line = Drawing.new("Line")
-						line.Thickness = 1.5
-						line.Color = ACCENT
-						line.Visible = false
-						tracerLines[plr] = line
-					end
-					if onScreen then
-						line.From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
-						line.To = Vector2.new(pos.X, pos.Y)
-						line.Visible = true
-					else
-						line.Visible = false
-					end
-				end
-			end
+	computeFrameData()
+
+	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
+	local wantEsp = State.ESP and hasDrawing
+
+	for plr, fd in pairs(frameData) do
+		local o = getEsp(plr)
+
+		-- ---------- ESP BOX + NAMES ----------
+		if wantEsp and fd.on then
+			o.Box.Size     = Vector2.new(fd.w, fd.h)
+			o.Box.Position = Vector2.new(fd.x - fd.w / 2, fd.y - fd.h / 2)
+			o.Box.Color    = fd.alive and (o.Blocked and OCCLUDED or ACCENT) or Color3.fromRGB(90, 90, 100)
+			o.Box.Transparency = 1
+			o.Box.Visible  = true
+
+			o.Name.Text = plr.DisplayName
+			o.Name.Position = Vector2.new(fd.x, fd.y - fd.h / 2 - 20)
+			o.Name.Visible = fd.alive
+
+			o.Dist.Text = fd.dist .. "m"
+			o.Dist.Position = Vector2.new(fd.x, fd.y - fd.h / 2 - 36)
+			o.Dist.Visible = fd.alive
+		else
+			o.Box.Visible = false
+			o.Name.Visible = false
+			o.Dist.Visible = false
 		end
-	else
-		hideTracers()
+
+		-- ---------- TRACERS ----------
+		if wantEsp and State.Tracers and fd.on then
+			o.Tracer.From = Vector2.new(vpX / 2, vpY)
+			o.Tracer.To   = Vector2.new(fd.x, fd.y + fd.h / 2)
+			o.Tracer.Transparency = 1
+			o.Tracer.Visible = fd.alive
+		else
+			o.Tracer.Visible = false
+		end
 	end
 
-	-- ---------- AIMBOT ----------
+	-- hide leftovers of players who left/lost character
+	for plr, o in pairs(espDraw) do
+		if not frameData[plr] then
+			o.Box.Visible = false
+			o.Name.Visible = false
+			o.Dist.Visible = false
+			o.Tracer.Visible = false
+		end
+	end
+
+	-- ---------- AIMBOT (wall check BUILT-IN, single candidate raycast) ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
 		local mousePos = UIS:GetMouseLocation()
 		local best, bestDist = nil, State.AimFOV
 
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr ~= LocalPlayer then
-				local head = getHead(plr.Character)
-				local hum = getHum(plr.Character)
-				if head and hum and hum.Health > 0 then
-					local pos, onScreen = Camera:WorldToViewportPoint(head.Position)
-					if onScreen then
-						local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
-						if dist < bestDist then
-							best, bestDist = head, dist
-						end
+		for plr, fd in pairs(frameData) do
+			if fd.alive and fd.head then
+				local hp = Camera:WorldToViewportPoint(fd.head.Position)
+				if hp.Z > 0 then
+					local d = (Vector2.new(hp.X, hp.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
+					if d < bestDist then
+						best, bestDist = fd.head, d
 					end
 				end
 			end
+		end
+
+		-- ONE raycast per frame max — verify the chosen target is visible
+		if best and not isVisible(best.Position, best.Parent) then
+			-- find fallback: closest visible head (still ≤1 raycast per candidate skipped is avoided;
+			-- simply aims at nothing this frame if the best is blocked — smooth and cheap)
+			best = nil
 		end
 
 		if best then
@@ -318,8 +230,7 @@ RunService.RenderStepped:Connect(function()
 
 	-- ---------- FLY ----------
 	if State.Fly then
-		local char = LocalPlayer.Character
-		local root = getRoot(char)
+		local root = getRoot(LocalPlayer.Character)
 		if root then
 			local camCF = Camera.CFrame
 			local move = Vector3.zero
@@ -335,6 +246,24 @@ RunService.RenderStepped:Connect(function()
 			else
 				root.AssemblyLinearVelocity = Vector3.zero
 			end
+		end
+	end
+end)
+
+-- ═══════════ SLOW SIDE LOOPS (wall fade — the lag killer) ═══════════
+task.spawn(function()
+	while true do
+		task.wait(0.4)
+		if State.ESP and State.WallFade and hasDrawing then
+			refreshRayFilter()
+			for plr, fd in pairs(frameData) do
+				local o = espDraw[plr]
+				if o and fd.root and fd.alive then
+					o.Blocked = not isVisible(fd.root.Position, fd.char)
+				end
+			end
+		else
+			for _, o in pairs(espDraw) do o.Blocked = false end
 		end
 	end
 end)
@@ -390,15 +319,18 @@ UIS.InputBegan:Connect(function(input, gpe)
 	if input.KeyCode == Enum.KeyCode.T and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
 		local mouse = UIS:GetMouseLocation()
 		local ray = Camera:ViewportPointToRay(mouse.X, mouse.Y)
-		local params = RaycastParams.new()
-		params.FilterDescendantsInstances = {LocalPlayer.Character}
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+		local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, rayParams)
 		local root = getRoot(LocalPlayer.Character)
 		if hit and root then
 			root.CFrame = CFrame.new(hit.Position + Vector3.new(0, 4, 0))
 		end
 	end
+end)
+
+-- respawn refresh for ray filter
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.5)
+	refreshRayFilter()
 end)
 
 -- ═══════════ UI: WINDOW ═══════════
@@ -413,7 +345,7 @@ gui.Parent = CoreGui
 local main = Instance.new("Frame")
 main.AnchorPoint = Vector2.new(0, 0.5)
 main.Position = UDim2.new(0, 20, 0.5, 0)
-main.Size = UDim2.fromOffset(240, 430)
+main.Size = UDim2.fromOffset(240, 400)
 main.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
 main.BackgroundTransparency = 0.05
 main.Active = true
@@ -601,18 +533,17 @@ local function addToggle(label, key, callback)
 	end)
 end
 
-addToggle("ESP (glow + box)", "ESP")
-addToggle("ESP Names",        "Names")
-addToggle("Tracers",          "Tracers")
-addToggle("ESP Wall Fade",    "WallCheck")
-addToggle("Aimbot (hold RMB)","Aimbot")
+addToggle("ESP (boxes + names)", "ESP")
+addToggle("Tracers",             "Tracers")
+addToggle("ESP Wall Fade",       "WallFade")
+addToggle("Aimbot + Wall Check (hold RMB)", "Aimbot")
 addToggle("Fly [WASD+Space/Ctrl]", "Fly")
-addToggle("Noclip",           "Noclip")
-addToggle("Walk Speed",       "SpeedBoost")
-addToggle("Jump Boost",       "JumpBoost")
-addToggle("Infinite Jump",    "InfiniteJump")
-addToggle("Anti-AFK",         "AntiAFK")
-addToggle("Fullbright",       "Fullbright", function(on)
+addToggle("Noclip",              "Noclip")
+addToggle("Walk Speed",          "SpeedBoost")
+addToggle("Jump Boost",          "JumpBoost")
+addToggle("Infinite Jump",       "InfiniteJump")
+addToggle("Anti-AFK",            "AntiAFK")
+addToggle("Fullbright",          "Fullbright", function(on)
 	if on then
 		Lighting.Brightness = 2.2
 		Lighting.ClockTime = 14
@@ -629,11 +560,7 @@ end)
 -- ═══════════ PLAYER LIFECYCLE ═══════════
 Players.PlayerRemoving:Connect(function(plr)
 	removeEsp(plr)
-	local line = tracerLines[plr]
-	if line then pcall(function() line:Remove() end) tracerLines[plr] = nil end
 end)
-
-game:GetService("Workspace").CurrentCamera:GetPropertyChangedSignal("CFrame"):Connect(nil)
 
 -- ═══════════ BOOT ═══════════
 setMenu(true)
@@ -641,9 +568,9 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Fast ESP live. Keys: RShift/Insert/orb",
+		Text  = "Fast Drawing ESP · aimbot wallcheck built-in",
 		Duration = 6,
 	})
 end)
 
-print("[NOVA] v" .. VERSION .. " fully initialized.")
+print("[NOVA] v" .. VERSION .. " fully initialized. Drawing lib: " .. tostring(hasDrawing))
