@@ -1,12 +1,12 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.6.0)
---  NEW: event-driven ESP lifecycle (join/death/respawn
---  tracked instantly) + live HP in nametags
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.7.0)
+--  ESP rebuilt: TRUE-fit bounding boxes (accurate on ANY
+--  rig/game incl. Operation1) + edge-clamped rendering
 --  Paste this file WHOLE. Never edit fragments.
 --╾──────────────────────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.6.0"
+local VERSION  = Manifest.version or "1.7.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -94,10 +94,68 @@ local function isFriendly(plr)
 	return State.TeamCheck and plr.Team ~= nil and plr.Team == LocalPlayer.Team
 end
 
+-- ═══════════ TRUE-FIT BOX COMPUTATION ═══════════
+-- Projects the 8 corners of the character's real bounding box to screen.
+-- Accurate on any rig, rotation, crouch, seat, or custom character.
+local CORNER_OFFSETS = {
+	Vector3.new( 1,  1,  1), Vector3.new( 1,  1, -1),
+	Vector3.new( 1, -1,  1), Vector3.new( 1, -1, -1),
+	Vector3.new(-1,  1,  1), Vector3.new(-1,  1, -1),
+	Vector3.new(-1, -1,  1), Vector3.new(-1, -1, -1),
+}
+
+local function computeBoxScreen(char)
+	-- returns minX, minY, maxX, maxY (screen px), centerX, centerY, success
+	local cx, cy = nil, nil
+
+	local cf, size
+	local ok = pcall(function()
+		cf, size = char:GetBoundingBox()
+	end)
+	if not ok or not cf then
+		local root = getRoot(char)
+		if not root then return nil end
+		cf, size = root.CFrame, Vector3.new(3.5, 6, 1.5)
+	end
+
+	size = size / 2
+	local minX, minY = math.huge, math.huge
+	local maxX, maxY = -math.huge, -math.huge
+	local sumX, sumY, count = 0, 0, 0
+	local anyVisible = false
+
+	for _, off in ipairs(CORNER_OFFSETS) do
+		local worldCorner = cf * (size * off)
+		local sp, vis = Camera:WorldToViewportPoint(worldCorner)
+		if sp.Z > 0 then
+			anyVisible = true
+			sumX += sp.X; sumY += sp.Y; count += 1
+			if sp.X < minX then minX = sp.X end
+			if sp.Y < minY then minY = sp.Y end
+			if sp.X > maxX then maxX = sp.X end
+			if sp.Y > maxY then maxY = sp.Y end
+		end
+	end
+
+	if not anyVisible or count == 0 then return nil end
+	cx, cy = sumX / count, sumY / count
+
+	-- clamp to viewport so edge-straddlers stay visible
+	local vp = Camera.ViewportSize
+	minX = math.clamp(minX, 0, vp.X)
+	maxX = math.clamp(maxX, 0, vp.X)
+	minY = math.clamp(minY, 0, vp.Y)
+	maxY = math.clamp(maxY, 0, vp.Y)
+
+	if (maxX - minX) < 2 then maxX = minX + 2 end
+	if (maxY - minY) < 4 then maxY = minY + 4 end
+
+	return minX, minY, maxX, maxY, cx, cy
+end
+
 -- ═══════════ ESP DRAWING OBJECTS ═══════════
 local hasDrawing = (typeof(Drawing) == "table")
-local espDraw = {}  -- [player] = {Box, Name, Dist, Tracer, Blocked, Alive, Bound}
-                    -- Bound = which Character the row is hooked to
+local espDraw = {}
 
 local function newDrawing(kind, props)
 	if not hasDrawing then return nil end
@@ -149,37 +207,31 @@ local function getEsp(plr)
 	return o
 end
 
--- ═══════════ CHARACTER LIFECYCLE HOOKS ═══════════
--- Called on join AND on every respawn. Instant, event-driven — no polling.
+-- ═══════════ LIFECYCLE HOOKS ═══════════
 local function bindCharacter(plr, char)
 	local o = getEsp(plr)
 	o.Bound = char
-	o.Alive = true
 	o.Blocked = false
 
-	local hum = char:WaitForChild("Humanoid", 10)
+	local hum = char:WaitForChild("Humanoid", 8)
+	o.Alive = not hum or hum.Health > 0
+
 	if hum then
-		o.Alive = hum.Health > 0
 		hum.Died:Connect(function()
-			-- death: visually marked + box hidden until respawn
 			o.Alive = false
 			hideRow(o)
 		end)
-		-- live HP into the name tag (lightweight)
 		hum.HealthChanged:Connect(function(hp)
-			if State.ESP and o.Alive then
+			if State.ESP and o.Alive and o.Box.Visible then
 				o.Name.Text = ("%s · %d%%"):format(plr.DisplayName, math.floor(hp / math.max(hum.MaxHealth, 1) * 100 + 0.5))
 			end
 		end)
 	end
 end
 
--- hook every existing player + all future joins
 for _, plr in ipairs(Players:GetPlayers()) do
 	if plr ~= LocalPlayer then
-		if plr.Character then
-			task.spawn(bindCharacter, plr, plr.Character)
-		end
+		if plr.Character then task.spawn(bindCharacter, plr, plr.Character) end
 		plr.CharacterAdded:Connect(function(char)
 			task.wait(0.1)
 			bindCharacter(plr, char)
@@ -189,10 +241,8 @@ end
 
 Players.PlayerAdded:Connect(function(plr)
 	if plr == LocalPlayer then return end
-	getEsp(plr) -- reserve row instantly
-	if plr.Character then
-		task.spawn(bindCharacter, plr, plr.Character)
-	end
+	getEsp(plr)
+	if plr.Character then task.spawn(bindCharacter, plr, plr.Character) end
 	plr.CharacterAdded:Connect(function(char)
 		task.wait(0.1)
 		bindCharacter(plr, char)
@@ -201,7 +251,6 @@ end)
 
 Players.PlayerRemoving:Connect(removeEsp)
 
--- safety: refresh world-ray filter on own respawn + recapture stats
 LocalPlayer.CharacterAdded:Connect(function()
 	task.wait(0.5)
 	refreshRayFilter()
@@ -209,7 +258,7 @@ LocalPlayer.CharacterAdded:Connect(function()
 	Original.JumpPower = nil
 end)
 
--- ═══════════ WALL FADE SIDE LOOP ═══════════
+-- ═══════════ WALL FADE LOOP ═══════════
 task.spawn(function()
 	while true do
 		task.wait(0.4)
@@ -234,7 +283,6 @@ end)
 -- ═══════════ RENDER LOOP ═══════════
 RunService.RenderStepped:Connect(function(deltaTime)
 	local camPos = Camera.CFrame.Position
-	local tanFov = math.tan(math.rad(Camera.FieldOfView * 0.5))
 	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
 	local wantEsp = State.ESP and hasDrawing
 
@@ -242,55 +290,51 @@ RunService.RenderStepped:Connect(function(deltaTime)
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer then
 			local char = plr.Character
-			local root = getRoot(char)
 			local o = getEsp(plr)
 
-			-- rebind if character swapped without event (edge cases)
-			if wantEsp and root and o.Bound ~= char then
-				bindCharacter(plr, char)
-			end
+			if wantEsp and char then
+				local root = getRoot(char)
+				if root and o.Bound ~= char then
+					bindCharacter(plr, char)
+				end
 
-			-- DEAD or no character → hide fully (death reflects instantly)
-			if wantEsp and root and o.Alive then
-				local pos, on = Camera:WorldToViewportPoint(root.Position)
-				if pos.Z > 0 and on then
-					local hum = getHum(char)
-					if hum and hum.Health <= 0 then
-						o.Alive = false
-						hideRow(o)
-					else
-						local scale = 1 / (pos.Z * tanFov * 2) * 100
-						local w = math.max(5, math.floor(4.2 * scale))
-						local h = math.max(8, math.floor(6.4 * scale))
+				local hum = getHum(char)
+				local aliveByHp = (hum == nil) or (hum.Health > 0)
+
+				if o.Alive and aliveByHp then
+					local minX, minY, maxX, maxY, cx, cy = computeBoxScreen(char)
+
+					if minX then
+						local w = maxX - minX
+						local h = maxY - minY
 						local friendly = isFriendly(plr)
 						local baseColor = friendly and FRIENDLY or ACCENT
 
 						o.Box.Size     = Vector2.new(w, h)
-						o.Box.Position = Vector2.new(pos.X - w / 2, pos.Y - h / 2)
+						o.Box.Position = Vector2.new(minX, minY)
 						o.Box.Color    = o.Blocked and OCCLUDED or baseColor
 						o.Box.Transparency = 1
 						o.Box.Visible  = true
 
-						-- keep name fresh even without HealthChanged firing
-						if not o.Name.Text:find(plr.DisplayName) then
-							o.Name.Text = plr.DisplayName
-						end
-						o.Name.Position = Vector2.new(pos.X, pos.Y - h / 2 - 20)
+						o.Name.Text = plr.DisplayName .. (friendly and " ●" or "")
+						o.Name.Position = Vector2.new(cx, minY - 16)
 						o.Name.Visible = true
 
 						o.Dist.Text = math.floor((camPos - root.Position).Magnitude + 0.5) .. "m"
-						o.Dist.Position = Vector2.new(pos.X, pos.Y - h / 2 - 38)
+						o.Dist.Position = Vector2.new(cx, maxY + 4)
 						o.Dist.Visible = true
 
 						if State.Tracers then
 							o.Tracer.From = Vector2.new(vpX / 2, vpY)
-							o.Tracer.To   = Vector2.new(pos.X, pos.Y + h / 2)
+							o.Tracer.To   = Vector2.new(cx, maxY)
 							o.Tracer.Color = baseColor
 							o.Tracer.Transparency = 1
 							o.Tracer.Visible = true
 						else
 							o.Tracer.Visible = false
 						end
+					else
+						hideRow(o)
 					end
 				else
 					hideRow(o)
@@ -301,11 +345,8 @@ RunService.RenderStepped:Connect(function(deltaTime)
 		end
 	end
 
-	-- players who LEFT: purge their drawings
-	for plr, o in pairs(espDraw) do
-		if not plr.Parent then
-			removeEsp(plr)
-		end
+	for plr in pairs(espDraw) do
+		if not plr.Parent then removeEsp(plr) end
 	end
 
 	-- ---------- AIMBOT ----------
@@ -901,7 +942,7 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Live ESP: joins/deaths tracked instantly",
+		Text  = "True-fit ESP: boxes hug real characters now",
 		Duration = 6,
 	})
 end)
