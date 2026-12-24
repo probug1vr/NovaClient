@@ -1,12 +1,13 @@
 --╾──────────────────────────────────────────────────────╼
---  ⭑ N O V A   C L I E N T  —  source.lua  (v1.3.0)
---  NEW: sliders (FOV/Smoothing/FlySpeed/WalkSpeed) · Team Check
+--  ⭑ N O V A   C L I E N T  —  source.lua  (v1.4.0)
+--  AIMBOT restored to v1.2.0 feel · FLY = CFrame-based
+--  MOBILE: touch UI scaling + fly up/down buttons
 --  Menu keys: RightShift | Insert | End | tap the ⭑ orb
 --  Paste this file WHOLE. Never edit fragments.
---╾──────────────────────────────────────────────────────╼
+--╾──────────────────────────────────────╼
 
 local Manifest = (typeof(NovaManifest) == "table" and NovaManifest) or {}
-local VERSION  = Manifest.version or "1.3.0"
+local VERSION  = Manifest.version or "1.4.0"
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -19,6 +20,7 @@ local Camera       = workspace.CurrentCamera
 local LocalPlayer  = Players.LocalPlayer
 
 local CoreGui = (gethui and gethui()) or game:GetService("CoreGui")
+local IS_TOUCH = UIS.TouchEnabled and not UIS.KeyboardEnabled
 
 -- ═══════════ STATE ═══════════
 local State = {
@@ -26,20 +28,22 @@ local State = {
 	Tracers      = false,
 	Aimbot       = false,
 	TeamCheck    = false,
-	AimSmooth    = 0.35,   -- 0.1 = snappy, 0.9 = floaty (slider 10..90)
-	AimFOV       = 120,    -- slider 30..400
+	AimSmooth    = 35,   -- % (35 ≈ old 0.35 feel)
+	AimFOV       = 120,
 	WallFade     = true,
 	Fly          = false,
-	FlySpeed     = 60,     -- slider 20..250
+	FlySpeed     = 60,
 	Noclip       = false,
 	SpeedBoost   = false,
-	WalkSpeed    = 32,     -- slider 16..250
+	WalkSpeed    = 32,
 	JumpBoost    = false,
 	JumpPower    = 85,
 	InfiniteJump = false,
 	Fullbright   = false,
 	AntiAFK      = false,
 	MenuOpen     = false,
+	FlyUp        = false, -- held by mobile buttons
+	FlyDown      = false,
 }
 
 local ACCENT   = Color3.fromRGB(126, 87, 255)
@@ -69,11 +73,8 @@ local function isVisible(position, targetChar)
 	return not hit or hit.Instance:IsDescendantOf(targetChar)
 end
 
--- ═══════════ TEAM CHECK ═══════════
 local function isFriendly(plr)
-	if not State.TeamCheck then return false end
-	if plr.Team == nil then return false end
-	return plr.Team == LocalPlayer.Team
+	return State.TeamCheck and plr.Team ~= nil and plr.Team == LocalPlayer.Team
 end
 
 -- ═══════════ ESP (Drawing lib) ═══════════
@@ -106,8 +107,8 @@ local function getEsp(plr)
 	if o then return o end
 	o = {
 		Box     = newDrawing("Square", { Thickness = 2, Filled = false, Color = ACCENT, Transparency = 1 }),
-		Name    = newDrawing("Text",   { Size = 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
-		Dist    = newDrawing("Text",   { Size = 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
+		Name    = newDrawing("Text",   { Size = IS_TOUCH and 17 or 15, Center = true, Outline = true, Color = Color3.fromRGB(240, 240, 255), Font = 2 }),
+		Dist    = newDrawing("Text",   { Size = IS_TOUCH and 14 or 12, Center = true, Outline = true, Color = ACCENT, Font = 2 }),
 		Tracer  = newDrawing("Line",   { Thickness = 1.5, Color = ACCENT, Transparency = 1 }),
 		Blocked = false,
 	}
@@ -115,154 +116,227 @@ local function getEsp(plr)
 	return o
 end
 
--- ═══════════ FRAME DATA CACHE ═══════════
-local frameData = {}
+-- ═══════════ WALL FADE SIDE LOOP ═══════════
+task.spawn(function()
+	while true do
+		task.wait(0.4)
+		if State.ESP and State.WallFade and hasDrawing then
+			refreshRayFilter()
+			local camPos = Camera.CFrame.Position
+			for plr, o in pairs(espDraw) do
+				local root = getRoot(plr.Character)
+				local hum = getHum(plr.Character)
+				if root and hum and hum.Health > 0 then
+					o.Blocked = not isVisible(root.Position, plr.Character)
+				else
+					o.Blocked = false
+				end
+			end
+		else
+			for _, o in pairs(espDraw) do o.Blocked = false end
+		end
+	end
+end)
 
-local function computeFrameData()
-	frameData = {}
+-- ═══════════ MOBILE FLY BUTTONS ═══════════
+local mobileFlyGui, btnUp, btnDown
+task.spawn(function()
+	if not IS_TOUCH then return end
+	mobileFlyGui = Instance.new("ScreenGui")
+	mobileFlyGui.Name = "Nova_MobileFly"
+	mobileFlyGui.ResetOnSpawn = false
+	mobileFlyGui.IgnoreGuiInset = true
+	pcall(function() mobileFlyGui.Parent = CoreGui end)
+	if not mobileFlyGui.Parent then mobileFlyGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+	local holder = Instance.new("Frame")
+	holder.AnchorPoint = Vector2.new(1, 1)
+	holder.Position = UDim2.new(1, -14, 1, -110)
+	holder.Size = UDim2.fromOffset(76, 130)
+	holder.BackgroundTransparency = 1
+	holder.Visible = false
+	holder.Parent = mobileFlyGui
+
+	local function makeBtn(txt, yPos)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(64, 56)
+		b.Position = UDim2.new(0, 6, 0, yPos)
+		b.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
+		b.BackgroundTransparency = 0.25
+		b.Text = txt
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 22
+		b.TextColor3 = Color3.fromRGB(196, 181, 255)
+		b.AutoButtonColor = false
+		b.Parent = holder
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 12)
+		local bs = Instance.new("UIStroke")
+		bs.Color = ACCENT; bs.Thickness = 1.2; bs.Transparency = 0.4; bs.Parent = b
+		return b
+	end
+
+	btnUp   = makeBtn("▲", 0)
+	btnDown = makeBtn("▼", 74)
+
+	btnUp.MouseButton1Down:Connect(function()   State.FlyUp = true   end)
+	btnUp.MouseButton1Up:Connect(function()     State.FlyUp = false  end)
+	btnDown.MouseButton1Down:Connect(function() State.FlyDown = true end)
+	btnDown.MouseButton1Up:Connect(function()   State.FlyDown = false end)
+
+	_G.__NovaFlyHolder = holder
+end)
+
+-- ═══════════ RENDER LOOP ═══════════
+RunService.RenderStepped:Connect(function(deltaTime)
 	local camPos = Camera.CFrame.Position
 	local tanFov = math.tan(math.rad(Camera.FieldOfView * 0.5))
+	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
+	local wantEsp = State.ESP and hasDrawing
+
+	-- ---------- ESP (single pass) ----------
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer then
 			local char = plr.Character
 			local root = getRoot(char)
-			if root then
+			local o = getEsp(plr)
+
+			if wantEsp and root then
 				local pos, on = Camera:WorldToViewportPoint(root.Position)
-				if pos.Z > 0 then
+				if pos.Z > 0 and on then
 					local scale = 1 / (pos.Z * tanFov * 2) * 100
+					local w = math.max(5, math.floor(4.2 * scale))
+					local h = math.max(8, math.floor(6.4 * scale))
 					local hum = getHum(char)
-					frameData[plr] = {
-						on    = on,
-						x     = pos.X,
-						y     = pos.Y,
-						w     = math.max(5, math.floor(4.2 * scale)),
-						h     = math.max(8, math.floor(6.4 * scale)),
-						dist  = math.floor((camPos - root.Position).Magnitude + 0.5),
-						char  = char,
-						root  = root,
-						head  = getHead(char),
-						friendly = isFriendly(plr),
-						alive = hum ~= nil and hum.Health > 0,
-					}
+					local alive = hum ~= nil and hum.Health > 0
+					local friendly = isFriendly(plr)
+
+					local baseColor = friendly and FRIENDLY or ACCENT
+					local deadCol = Color3.fromRGB(90, 90, 100)
+
+					o.Box.Size     = Vector2.new(w, h)
+					o.Box.Position = Vector2.new(pos.X - w / 2, pos.Y - h / 2)
+					o.Box.Color    = (alive and (o.Blocked and OCCLUDED or baseColor)) or deadCol
+					o.Box.Transparency = 1
+					o.Box.Visible  = true
+
+					o.Name.Text = plr.DisplayName .. (friendly and " ●" or "")
+					o.Name.Position = Vector2.new(pos.X, pos.Y - h / 2 - 20)
+					o.Name.Visible = alive
+
+					local dist = math.floor((camPos - root.Position).Magnitude + 0.5)
+					o.Dist.Text = dist .. "m"
+					o.Dist.Position = Vector2.new(pos.X, pos.Y - h / 2 - 38)
+					o.Dist.Visible = alive
+
+					if State.Tracers then
+						o.Tracer.From = Vector2.new(vpX / 2, vpY)
+						o.Tracer.To   = Vector2.new(pos.X, pos.Y + h / 2)
+						o.Tracer.Color = baseColor
+						o.Tracer.Transparency = 1
+						o.Tracer.Visible = alive
+					else
+						o.Tracer.Visible = false
+					end
+				else
+					o.Box.Visible = false
+					o.Name.Visible = false
+					o.Dist.Visible = false
+					o.Tracer.Visible = false
 				end
-			end
-		end
-	end
-end
-
--- ═══════════ RENDER LOOP ═══════════
-RunService.RenderStepped:Connect(function()
-	computeFrameData()
-
-	local vpX, vpY = Camera.ViewportSize.X, Camera.ViewportSize.Y
-	local wantEsp = State.ESP and hasDrawing
-
-	for plr, fd in pairs(frameData) do
-		local o = getEsp(plr)
-
-		-- ---------- ESP ----------
-		if wantEsp and fd.on then
-			local baseColor = fd.friendly and FRIENDLY or ACCENT
-			local deadCol   = Color3.fromRGB(90, 90, 100)
-
-			o.Box.Size     = Vector2.new(fd.w, fd.h)
-			o.Box.Position = Vector2.new(fd.x - fd.w / 2, fd.y - fd.h / 2)
-			o.Box.Color    = (fd.alive and (o.Blocked and OCCLUDED or baseColor)) or deadCol
-			o.Box.Transparency = 1
-			o.Box.Visible  = true
-
-			o.Name.Text = plr.DisplayName .. (fd.friendly and " ●" or "")
-			o.Name.Position = Vector2.new(fd.x, fd.y - fd.h / 2 - 20)
-			o.Name.Visible = fd.alive
-
-			o.Dist.Text = fd.dist .. "m"
-			o.Dist.Position = Vector2.new(fd.x, fd.y - fd.h / 2 - 36)
-			o.Dist.Visible = fd.alive
-
-			if State.Tracers then
-				o.Tracer.From = Vector2.new(vpX / 2, vpY)
-				o.Tracer.To   = Vector2.new(fd.x, fd.y + fd.h / 2)
-				o.Tracer.Color = baseColor
-				o.Tracer.Transparency = 1
-				o.Tracer.Visible = fd.alive
 			else
+				o.Box.Visible = false
+				o.Name.Visible = false
+				o.Dist.Visible = false
 				o.Tracer.Visible = false
 			end
-		else
-			o.Box.Visible = false
-			o.Name.Visible = false
-			o.Dist.Visible = false
-			o.Tracer.Visible = false
 		end
 	end
 
-	for plr, o in pairs(espDraw) do
-		if not frameData[plr] then
-			o.Box.Visible = false
-			o.Name.Visible = false
-			o.Dist.Visible = false
-			o.Tracer.Visible = false
-		end
-	end
-
-	-- ---------- AIMBOT (wall check + team check built-in) ----------
+	-- ---------- AIMBOT (restored v1.2.0 logic exactly) ----------
 	if State.Aimbot and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
 		local mousePos = UIS:GetMouseLocation()
 		local best, bestDist = nil, State.AimFOV
 
-		for plr, fd in pairs(frameData) do
-			if fd.alive and fd.head and not fd.friendly then
-				local hp = Camera:WorldToViewportPoint(fd.head.Position)
-				if hp.Z > 0 then
-					local d = (Vector2.new(hp.X, hp.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
-					if d < bestDist then
-						best, bestDist = fd.head, d
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				local char = plr.Character
+				local head = getHead(char)
+				local hum  = getHum(char)
+				if head and hum and hum.Health > 0 and not isFriendly(plr) then
+					local pos, onScreen = Camera:WorldToViewportPoint(head.Position)
+					if onScreen then
+						local dist = (Vector2.new(pos.X, pos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
+						if dist < bestDist then
+							best, bestDist = head, dist
+						end
 					end
 				end
 			end
 		end
 
 		if best and not isVisible(best.Position, best.Parent) then
-			best = nil -- target behind a wall: don't yank the camera
+			best = nil
 		end
 
 		if best then
 			local alpha = math.clamp(1 - (State.AimSmooth / 100), 0.05, 1)
-			local goal = CFrame.lookAt(Camera.CFrame.Position, best.Position)
+			local goal = CFrame.lookAt(camPos, best.Position)
 			Camera.CFrame = Camera.CFrame:Lerp(goal, alpha)
 		end
 	end
 
-	-- ---------- FOV CIRCLE ----------
-	-- drawn via tiny ScreenGui ring (works everywhere, no Drawing.Circle quirks)
+	-- ---------- FOV RING ----------
 	if _G.__NovaFovRing then
-		_G.__NovaFovRing.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+		_G.__NovaFovRing.Position = UDim2.fromOffset(mousePos and mousePos.X or vpX/2, 0)
 		_G.__NovaFovRing.Visible = State.Aimbot
 	end
+	if _G.__NovaFovRing then
+		local mp = UIS:GetMouseLocation()
+		_G.__NovaFovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
+	end
 
-	-- ---------- FLY ----------
+	-- ---------- FLY (CFrame-based: works everywhere, mobile included) ----------
 	if State.Fly then
-		local root = getRoot(LocalPlayer.Character)
-		if root then
+		local char = LocalPlayer.Character
+		local root = getRoot(char)
+		local hum = getHum(char)
+		if root and hum then
 			local camCF = Camera.CFrame
 			local move = Vector3.zero
 			if UIS:IsKeyDown(Enum.KeyCode.W) then move += camCF.LookVector end
 			if UIS:IsKeyDown(Enum.KeyCode.S) then move -= camCF.LookVector end
 			if UIS:IsKeyDown(Enum.KeyCode.A) then move -= camCF.RightVector end
 			if UIS:IsKeyDown(Enum.KeyCode.D) then move += camCF.RightVector end
-			if UIS:IsKeyDown(Enum.KeyCode.Space) then move += Vector3.yAxis end
-			if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then move -= Vector3.yAxis end
+			if UIS:IsKeyDown(Enum.KeyCode.Space) or State.FlyUp then move += Vector3.yAxis end
+			if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or State.FlyDown then move -= Vector3.yAxis end
+
+			-- kill gravity/inertia so movement is fully ours
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
 
 			if move.Magnitude > 0 then
-				root.AssemblyLinearVelocity = move.Unit * State.FlySpeed
-			else
-				root.AssemblyLinearVelocity = Vector3.zero
+				root.CFrame = root.CFrame + (move.Unit * State.FlySpeed * deltaTime)
 			end
+
+			-- keep upright
+			local rot = root.CFrame.Rotation
+			local flatYaw = math.atan2(-rot.LookVector.X, -rot.LookVector.Z)
+			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, flatYaw, 0)
 		end
 	end
 end)
 
--- ═══════════ FOV RING (ScreenGui-based, executor-proof) ═══════════
+-- sync mobile fly buttons visibility
+task.spawn(function()
+	while true do
+		task.wait(0.3)
+		if _G.__NovaFlyHolder then
+			_G.__NovaFlyHolder.Visible = State.Fly
+		end
+	end
+end)
+
+-- ═══════════ FOV RING ═══════════
 task.spawn(function()
 	local ringGui = Instance.new("ScreenGui")
 	ringGui.Name = "Nova_FOV"
@@ -273,7 +347,7 @@ task.spawn(function()
 
 	local ring = Instance.new("Frame")
 	ring.AnchorPoint = Vector2.new(0.5, 0.5)
-	ring.Size = UDim2.fromOffset(240, 240)
+	ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
 	ring.BackgroundTransparency = 1
 	ring.Visible = false
 	ring.Parent = ringGui
@@ -285,7 +359,6 @@ task.spawn(function()
 	rs.Parent = ring
 	_G.__NovaFovRing = ring
 
-	-- keep radius synced to the slider
 	task.spawn(function()
 		while ringGui.Parent do
 			ring.Size = UDim2.fromOffset(State.AimFOV * 2, State.AimFOV * 2)
@@ -294,25 +367,8 @@ task.spawn(function()
 	end)
 end)
 
--- ═══════════ SLOW LOOPS ═══════════
-task.spawn(function() -- wall fade, throttled
-	while true do
-		task.wait(0.4)
-		if State.ESP and State.WallFade and hasDrawing then
-			refreshRayFilter()
-			for plr, fd in pairs(frameData) do
-				local o = espDraw[plr]
-				if o and fd.root and fd.alive then
-					o.Blocked = not isVisible(fd.root.Position, fd.char)
-				end
-			end
-		else
-			for _, o in pairs(espDraw) do o.Blocked = false end
-		end
-	end
-end)
-
-RunService.Stepped:Connect(function() -- noclip
+-- ═══════════ OTHER SYSTEMS ═══════════
+RunService.Stepped:Connect(function()
 	if State.Noclip then
 		local char = LocalPlayer.Character
 		if char then
@@ -325,7 +381,7 @@ RunService.Stepped:Connect(function() -- noclip
 	end
 end)
 
-task.spawn(function() -- walkspeed/jump enforcer
+task.spawn(function()
 	while true do
 		task.wait(0.5)
 		local hum = getHum(LocalPlayer.Character)
@@ -371,11 +427,11 @@ LocalPlayer.CharacterAdded:Connect(function()
 	refreshRayFilter()
 end)
 
-Players.PlayerRemoving:Connect(function(plr)
-	removeEsp(plr)
-end)
+Players.PlayerRemoving:Connect(removeEsp)
 
 -- ═══════════ UI: WINDOW ═══════════
+local SCALE = IS_TOUCH and 1.25 or 1 -- bigger UI on touch devices
+
 local gui = Instance.new("ScreenGui")
 gui.Name = "Nova_" .. VERSION
 gui.ResetOnSpawn = false
@@ -387,7 +443,7 @@ gui.Parent = CoreGui
 local main = Instance.new("Frame")
 main.AnchorPoint = Vector2.new(0, 0.5)
 main.Position = UDim2.new(0, 20, 0.5, 0)
-main.Size = UDim2.fromOffset(250, 480)
+main.Size = UDim2.fromOffset(250 * SCALE, 480 * SCALE)
 main.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
 main.BackgroundTransparency = 0.05
 main.Active = true
@@ -401,7 +457,7 @@ stroke.Transparency = 0.4
 stroke.Parent = main
 
 local header = Instance.new("Frame")
-header.Size = UDim2.new(1, 0, 0, 38)
+header.Size = UDim2.new(1, 0, 0, 38 * SCALE)
 header.BackgroundTransparency = 1
 header.Parent = main
 
@@ -410,7 +466,7 @@ title.Size = UDim2.fromScale(1, 1)
 title.BackgroundTransparency = 1
 title.Text = "⭑ NOVA CLIENT  v" .. VERSION
 title.Font = Enum.Font.GothamBold
-title.TextSize = 14
+title.TextSize = math.floor(14 * SCALE)
 title.TextColor3 = Color3.fromRGB(196, 181, 255)
 title.Parent = header
 
@@ -424,11 +480,12 @@ local function setMenu(open)
 end
 local function toggleMenu() setMenu(not State.MenuOpen) end
 
--- ═══════════ UI: ORB ═══════════
+-- ═══════════ UI: ORB (bigger on touch) ═══════════
+local ORB_SIZE = IS_TOUCH and 48 or 34
 local orb = Instance.new("ImageButton")
 orb.AnchorPoint = Vector2.new(0.5, 0.5)
-orb.Position = UDim2.new(0, 34, 0.5, 0)
-orb.Size = UDim2.fromOffset(34, 34)
+orb.Position = UDim2.new(0, ORB_SIZE, 0.5, 0)
+orb.Size = UDim2.fromOffset(ORB_SIZE, ORB_SIZE)
 orb.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
 orb.BackgroundTransparency = 0.2
 orb.AutoButtonColor = false
@@ -443,7 +500,7 @@ orbLabel.Size = UDim2.fromScale(1, 1)
 orbLabel.BackgroundTransparency = 1
 orbLabel.Text = "⭑"
 orbLabel.Font = Enum.Font.GothamBold
-orbLabel.TextSize = 16
+orbLabel.TextSize = math.floor(ORB_SIZE * 0.5)
 orbLabel.TextColor3 = Color3.fromRGB(196, 181, 255)
 orbLabel.Parent = orb
 
@@ -472,7 +529,7 @@ do
 	RunService.RenderStepped:Connect(function()
 		if dragging then
 			local delta = UIS:GetMouseLocation() - startPt
-			if delta.Magnitude > 4 then moved = true end
+			if delta.Magnitude > 6 then moved = true end -- higher threshold for touch jitters
 			if moved then
 				orb.Position = UDim2.new(0, startPos.X.Offset + delta.X, 0, startPos.Y.Offset + delta.Y)
 			end
@@ -513,11 +570,11 @@ end)
 
 -- ═══════════ UI: ROWS ═══════════
 local scroll = Instance.new("ScrollingFrame")
-scroll.Position = UDim2.fromOffset(10, 42)
-scroll.Size = UDim2.new(1, -20, 1, -54)
+scroll.Position = UDim2.fromOffset(10, 42 * SCALE)
+scroll.Size = UDim2.new(1, -20, 1, -54 * SCALE)
 scroll.BackgroundTransparency = 1
 scroll.BorderSizePixel = 0
-scroll.ScrollBarThickness = 3
+scroll.ScrollBarThickness = 4
 scroll.ScrollBarImageColor3 = ACCENT
 scroll.CanvasSize = UDim2.new()
 scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
@@ -525,9 +582,11 @@ scroll.Parent = main
 local layout = Instance.new("UIListLayout", scroll)
 layout.Padding = UDim.new(0, 6)
 
+local ROW_H = math.floor(30 * SCALE)
+
 local function addToggle(label, key, callback)
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, -6, 0, 30)
+	btn.Size = UDim2.new(1, -6, 0, ROW_H)
 	btn.BackgroundColor3 = Color3.fromRGB(26, 26, 38)
 	btn.BorderSizePixel = 0
 	btn.Text = ""
@@ -550,7 +609,7 @@ local function addToggle(label, key, callback)
 	txt.BackgroundTransparency = 1
 	txt.Text = label
 	txt.Font = Enum.Font.GothamMedium
-	txt.TextSize = 12
+	txt.TextSize = math.floor(12 * SCALE)
 	txt.TextColor3 = Color3.fromRGB(220, 220, 235)
 	txt.TextXAlignment = Enum.TextXAlignment.Left
 	txt.Parent = btn
@@ -570,40 +629,39 @@ local function addToggle(label, key, callback)
 	end)
 end
 
--- Draggable slider row: label + live value + click/drag track
 local function addSlider(label, key, minV, maxV, callback)
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, -6, 0, 40)
+	row.Size = UDim2.new(1, -6, 0, 40 * SCALE)
 	row.BackgroundColor3 = Color3.fromRGB(26, 26, 38)
 	row.BorderSizePixel = 0
 	row.Parent = scroll
 	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
 
 	local txt = Instance.new("TextLabel")
-	txt.Size = UDim2.new(1, -24, 0, 18)
+	txt.Size = UDim2.new(1, -24, 0, 18 * SCALE)
 	txt.Position = UDim2.fromOffset(12, 3)
 	txt.BackgroundTransparency = 1
 	txt.Text = label
 	txt.Font = Enum.Font.GothamMedium
-	txt.TextSize = 11
+	txt.TextSize = math.floor(11 * SCALE)
 	txt.TextColor3 = Color3.fromRGB(220, 220, 235)
 	txt.TextXAlignment = Enum.TextXAlignment.Left
 	txt.Parent = row
 
 	local val = Instance.new("TextLabel")
-	val.Size = UDim2.new(0, 60, 0, 18)
+	val.Size = UDim2.new(0, 60, 0, 18 * SCALE)
 	val.Position = UDim2.new(1, -70, 0, 3)
 	val.BackgroundTransparency = 1
 	val.Text = tostring(State[key])
 	val.Font = Enum.Font.GothamBold
-	val.TextSize = 11
+	val.TextSize = math.floor(11 * SCALE)
 	val.TextColor3 = ACCENT
 	val.TextXAlignment = Enum.TextXAlignment.Right
 	val.Parent = row
 
 	local track = Instance.new("Frame")
-	track.Size = UDim2.new(1, -24, 0, 4)
-	track.Position = UDim2.fromOffset(12, 27)
+	track.Size = UDim2.new(1, -24, 0, IS_TOUCH and 10 or 4)
+	track.Position = UDim2.fromOffset(12, 27 * SCALE)
 	track.BackgroundColor3 = Color3.fromRGB(52, 52, 68)
 	track.BorderSizePixel = 0
 	track.Parent = row
@@ -619,7 +677,7 @@ local function addSlider(label, key, minV, maxV, callback)
 	local knob = Instance.new("Frame")
 	knob.AnchorPoint = Vector2.new(0.5, 0.5)
 	knob.Position = UDim2.new(fill.Size.X.Scale, 0, 0.5, 0)
-	knob.Size = UDim2.fromOffset(10, 10)
+	knob.Size = UDim2.fromOffset(IS_TOUCH and 16 or 10, IS_TOUCH and 16 or 10)
 	knob.BackgroundColor3 = Color3.fromRGB(235, 235, 255)
 	knob.BorderSizePixel = 0
 	knob.Parent = track
@@ -661,7 +719,7 @@ addToggle("ESP (boxes + names)", "ESP")
 addToggle("Tracers",             "Tracers")
 addToggle("Team Check (green allies)", "TeamCheck")
 addToggle("ESP Wall Fade",       "WallFade")
-addToggle("Aimbot + Wall Check (hold RMB)", "Aimbot")
+addToggle("Aimbot (hold RMB / tap fire)", "Aimbot")
 addToggle("Fly",                 "Fly")
 addToggle("Noclip",              "Noclip")
 addToggle("Walk Speed",          "SpeedBoost")
@@ -683,10 +741,10 @@ addToggle("Fullbright",          "Fullbright", function(on)
 end)
 
 -- ═══════════ SLIDERS ═══════════
-addSlider("Aimbot FOV",        "AimFOV",    30, 400)
-addSlider("Aimbot Smoothing",  "AimSmooth", 5, 95)
-addSlider("Fly Speed",         "FlySpeed",  20, 250)
-addSlider("Walk Speed Value",  "WalkSpeed", 16, 250)
+addSlider("Aimbot FOV",       "AimFOV",    30, 400)
+addSlider("Aimbot Smoothing", "AimSmooth", 5, 95)
+addSlider("Fly Speed",        "FlySpeed",  20, 250)
+addSlider("Walk Speed Value", "WalkSpeed", 16, 250)
 
 -- ═══════════ BOOT ═══════════
 setMenu(true)
@@ -694,9 +752,9 @@ setMenu(true)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "⭑ Nova Client v" .. VERSION,
-		Text  = "Sliders + Team Check live",
+		Text  = IS_TOUCH and "Mobile mode · tap ⭑ for menu" or "Old aimbot back · fly fixed",
 		Duration = 6,
 	})
 end)
 
-print("[NOVA] v" .. VERSION .. " fully initialized. Drawing lib: " .. tostring(hasDrawing))
+print("[NOVA] v" .. VERSION .. " loaded. touch=" .. tostring(IS_TOUCH) .. " drawing=" .. tostring(hasDrawing))
