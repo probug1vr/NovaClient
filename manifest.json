@@ -1,7 +1,7 @@
 {
   "version": "1.0.0",
-  "main": "https://raw.githubusercontent.com/YOURUSERNAME/NovaClient/main/source.lua",
-  "announcement": "",
+  "main": "https://raw.githubusercontent.com/probug1vr/NovaClient/main/source.lua",
+  "announcement": "Nova Client is live!",
   "dead": false,
   "reason": ""
 }
