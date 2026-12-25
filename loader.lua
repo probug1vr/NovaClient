@@ -6,13 +6,8 @@ local ps = game:GetService("Players")
 local hs = game:GetService("HttpService")
 local me = ps.LocalPlayer
 
--- where the manifest lives. jsdelivr mirror is backup for when
--- raw.githubusercontent starts rate limiting ppl
 local MANIFOLD = "https://raw.githubusercontent.com/probug1vr/NovaClient/main/manifest.json"
 
--- tried just trusting the manifest "main" url before but it bit me
--- when the json got messed up (404 page got compiled as lua lmao)
--- so now we always try these in order no matter what
 local SRC_FALLBACK = {
 	"https://raw.githubusercontent.com/probug1vr/NovaClient/main/source.lua",
 	"https://cdn.jsdelivr.net/gh/probug1vr/NovaClient@main/source.lua",
@@ -28,7 +23,6 @@ local function grab(url)
 	if ok and type(r)=="string" and #r>10 then return r end
 	ok, r = pcall(game.HttpGetAsync, game, url)
 	if ok and type(r)=="string" and #r>10 then return r end
-	-- last resort, the request() thing
 	local rq = (typeof(request)=="function" and request)
 		or (typeof(http_request)=="function" and http_request)
 	if rq then
@@ -37,7 +31,6 @@ local function grab(url)
 	end
 end
 
--- check its actually lua and not github saying 404 at us
 local function looksReal(s)
 	if not s or #s < 50 then return false end
 	if s:find("^%s*404") then return false end
@@ -53,7 +46,6 @@ end
 
 print("[nova] exc: "..(identifyexecutor and identifyexecutor() or "?"))
 
--- 1) manifest
 local raw = grab(MANIFOLD)
 local info = {}
 if raw then
@@ -61,7 +53,6 @@ if raw then
 	if ok and type(dec)=="table" then info = dec end
 end
 
--- kill switch, flip dead:true when a detection wave happens or smth
 if info.dead then
 	die("offline rn\n"..(info.reason or "maint"))
 end
@@ -72,7 +63,6 @@ end
 
 print("[nova] v"..(info.version or "?").."...")
 
--- 2) get the source, manifest url first then fallbacks
 local urls = {}
 if info.main then urls[#urls+1] = info.main end
 for _,u in ipairs(SRC_FALLBACK) do urls[#urls+1] = u end
@@ -92,9 +82,6 @@ if not src then
 	die("download failed\nretry in a min")
 end
 
--- 3) run it
--- no getfenv injection here anymore, obf'd chunks hate it.
--- nova source carries its own version fallback so thats fine
 local fn, err = loadstring(src)
 if not fn then
 	die("compile error, send this to owner:\n"..tostring(err))
