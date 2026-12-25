@@ -1,110 +1,109 @@
---╾──────────────────────────────────────────────────╼
---
---      ⭑  N O V A   C L I E N T  —  Loader v2.1 (FINAL)
---      by probug1vr  ·  github.com/probug1vr/NovaClient
---      Keep this file PLAINTEXT. Only source.lua gets obfuscated.
---
---╾──────────────────────────────────────────────────╼
+-- nova loader, keep this one un-obfed
+-- obf broke it last time so its staying readable, deal with it
+-- only source.lua gets scrambled
 
-local Players     = game:GetService("Players")
-local HttpService = game:GetService("HttpService")
-local player      = Players.LocalPlayer
+local ps = game:GetService("Players")
+local hs = game:GetService("HttpService")
+local me = ps.LocalPlayer
 
-local MANIFEST_URLS = {
-	"https://raw.githubusercontent.com/probug1vr/NovaClient/main/manifest.json",
-	-- future mirror: "https://pastebin.com/raw/XXXXXXX",
-}
-local FALLBACK_SOURCES = {
+-- where the manifest lives. jsdelivr mirror is backup for when
+-- raw.githubusercontent starts rate limiting ppl
+local MANIFOLD = "https://raw.githubusercontent.com/probug1vr/NovaClient/main/manifest.json"
+
+-- tried just trusting the manifest "main" url before but it bit me
+-- when the json got messed up (404 page got compiled as lua lmao)
+-- so now we always try these in order no matter what
+local SRC_FALLBACK = {
 	"https://raw.githubusercontent.com/probug1vr/NovaClient/main/source.lua",
 	"https://cdn.jsdelivr.net/gh/probug1vr/NovaClient@main/source.lua",
 }
-local DISCORD = ""
 
-local function httpGet(url)
-	local ok, res = pcall(game.HttpGet, game, url, true)
-	if ok and type(res) == "string" and #res > 10 then return res end
-	ok, res = pcall(game.HttpGet, game, url)
-	if ok and type(res) == "string" and #res > 10 then return res end
-	ok, res = pcall(game.HttpGetAsync, game, url)
-	if ok and type(res) == "string" and #res > 10 then return res end
-	local req = (typeof(request) == "function" and request)
-		or (typeof(http_request) == "function" and http_request)
-	if req then
-		ok, res = pcall(req, { Url = url, Method = "GET" })
-		if ok and type(res) == "table" and type(res.Body) == "string" then
-			return res.Body
-		end
+local DISC = "" -- drop invite here sometime
+
+local function grab(url)
+	-- executors are weird about which http fn exists so try em all
+	local ok, r = pcall(game.HttpGet, game, url, true)
+	if ok and type(r)=="string" and #r>10 then return r end
+	ok, r = pcall(game.HttpGet, game, url)
+	if ok and type(r)=="string" and #r>10 then return r end
+	ok, r = pcall(game.HttpGetAsync, game, url)
+	if ok and type(r)=="string" and #r>10 then return r end
+	-- last resort, the request() thing
+	local rq = (typeof(request)=="function" and request)
+		or (typeof(http_request)=="function" and http_request)
+	if rq then
+		ok, r = pcall(rq, {Url=url, Method="GET"})
+		if ok and type(r)=="table" and type(r.Body)=="string" then return r.Body end
 	end
-	return nil
 end
 
-local function isValidLua(src)
-	if not src or #src < 50 then return false end
-	if src:find("^%s*404") then return false end
-	if src:find("Not Found") then return false end
-	local lower = src:lower()
-	if lower:find("<!doctype html") or lower:find("<html") then return false end
+-- check its actually lua and not github saying 404 at us
+local function looksReal(s)
+	if not s or #s < 50 then return false end
+	if s:find("^%s*404") then return false end
+	if s:find("Not Found") then return false end
+	local lo = s:lower()
+	if lo:find("<!doctype html") or lo:find("<html") then return false end
 	return true
 end
 
-local function novaKick(msg)
-	player:Kick(("\n⭑  NOVA CLIENT\n\n%s%s"):format(msg, DISCORD ~= "" and ("\n\n" .. DISCORD) or ""))
+local function die(msg)
+	me:Kick("\n* NOVA CLIENT\n\n"..msg..(DISC ~= "" and ("\n\n"..DISC) or ""))
 end
 
-print("[NOVA] Executor: " .. (identifyexecutor and identifyexecutor() or "unknown"))
-print("[NOVA] Fetching manifest...")
+print("[nova] exc: "..(identifyexecutor and identifyexecutor() or "?"))
 
-local raw = httpGet(MANIFEST_URLS[1])
-local data = {}
+-- 1) manifest
+local raw = grab(MANIFOLD)
+local info = {}
 if raw then
-	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
-	if ok and type(decoded) == "table" then data = decoded end
+	local ok, dec = pcall(hs.JSONDecode, hs, raw)
+	if ok and type(dec)=="table" then info = dec end
 end
 
-if data.dead then
-	return novaKick("Temporarily offline.\n" .. (data.reason or "Maintenance."))
+-- kill switch, flip dead:true when a detection wave happens or smth
+if info.dead then
+	die("offline rn\n"..(info.reason or "maint"))
 end
 
-if data.games and not data.games[tostring(game.PlaceId)] then
-	return novaKick("This game isn't supported yet.")
+if info.games and not info.games[tostring(game.PlaceId)] then
+	die("game not supported yet")
 end
 
-print("[NOVA] Loading v" .. (data.version or "latest") .. "...")
+print("[nova] v"..(info.version or "?").."...")
 
--- Gather source candidates: manifest main + our own fallbacks
-local candidates = {}
-if data.main then table.insert(candidates, data.main) end
-for _, u in ipairs(FALLBACK_SOURCES) do
-	table.insert(candidates, u)
-end
+-- 2) get the source, manifest url first then fallbacks
+local urls = {}
+if info.main then urls[#urls+1] = info.main end
+for _,u in ipairs(SRC_FALLBACK) do urls[#urls+1] = u end
 
-local source = nil
-for _, url in ipairs(candidates) do
-	local try = httpGet(url)
-	if isValidLua(try) then
-		source = try
-		print("[NOVA] Source OK: " .. url)
+local src
+for _,u in ipairs(urls) do
+	local t = grab(u)
+	if looksReal(t) then
+		src = t
 		break
+	else
+		warn("[nova] bad src @ "..u)
 	end
-	warn("[NOVA] Bad source at: " .. url)
 end
 
-if not source then
-	return novaKick("Download failed.\nRetry in a minute.")
+if not src then
+	die("download failed\nretry in a min")
 end
 
--- Compile + run. NOTE: no getfenv injection here on purpose --
--- obfuscated sources may not tolerate env manipulation. Nova's
--- source reads the version from its own default instead.
-local fn, err = loadstring(source)
+-- 3) run it
+-- no getfenv injection here anymore, obf'd chunks hate it.
+-- nova source carries its own version fallback so thats fine
+local fn, err = loadstring(src)
 if not fn then
-	return novaKick("Compile error — report this:\n" .. tostring(err))
+	die("compile error, send this to owner:\n"..tostring(err))
 end
 
 local t0 = os.clock()
-local okRun, runErr = pcall(fn)
-if okRun then
-	print(("[NOVA] v%s loaded in %.2fs — welcome."):format(data.version or "?", os.clock() - t0))
+local okR, runErr = pcall(fn)
+if okR then
+	print(("[nova] done in %.2fs"):format(os.clock()-t0))
 else
-	warn("[NOVA] Runtime error: " .. tostring(runErr))
+	warn("[nova] runtime err: "..tostring(runErr))
 end
