@@ -1,6 +1,4 @@
--- nova loader, keep this one un-obfed
--- obf broke it last time so its staying readable, deal with it
--- only source.lua gets scrambled
+-- nova loader by probug1vr/ Gamerplayer5988
 
 local ps = game:GetService("Players")
 local hs = game:GetService("HttpService")
